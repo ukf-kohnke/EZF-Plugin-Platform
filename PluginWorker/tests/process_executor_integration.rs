@@ -199,6 +199,20 @@ fn explicit_host_uses_process_executor_for_all_runtime_calls_and_unloads_worker(
     let worker_pid = diagnostics.worker_pid.expect("live process executor must report worker PID");
     assert!(worker_pid > 0, "worker PID must be a valid non-zero process id");
 
+    let backend_process_group = unsafe { libc::getpgrp() };
+    let worker_process_group = unsafe { libc::getpgid(worker_pid as libc::pid_t) };
+    assert!(worker_process_group >= 0, "worker process group must be queryable");
+    assert_ne!(
+        worker_process_group,
+        backend_process_group,
+        "plugin workers must not share the backend foreground process group; otherwise terminal SIGINT also kills workers before graceful IPC shutdown"
+    );
+    assert_eq!(
+        worker_process_group,
+        worker_pid as libc::pid_t,
+        "process_group(0) must make each worker the leader of its dedicated process group"
+    );
+
     let response = host
         .handle_endpoint(ping_request())
         .expect("the endpoint operation must cross the IPC/process boundary");

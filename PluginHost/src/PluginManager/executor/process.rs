@@ -65,7 +65,7 @@ use std::{ fs, io };
 use std::process::{ Child, Command, ExitStatus, Stdio };
 use std::sync::Arc;
 use std::os::unix::fs::{ DirBuilderExt, PermissionsExt };
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::net::Shutdown;
 use std::os::unix::net::{ UnixListener, UnixStream };
 
@@ -508,6 +508,11 @@ impl ProcessExecutor {
             // diagnostics are returned through ProtocolError and exit telemetry is host-owned.
             command.stderr(Stdio::null());
         }
+        // Keep the worker out of the backend's foreground process group. Terminals deliver
+        // Ctrl+C (SIGINT) to every process in that group; without a dedicated group the worker
+        // would exit at the same time as the backend, before Rocket can run the graceful IPC
+        // shutdown fairing. The host still controls this child directly through its PID.
+        command.process_group(0);
         let child = command
             .spawn()
             .map_err(|error|

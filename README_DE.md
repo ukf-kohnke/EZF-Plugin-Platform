@@ -64,6 +64,8 @@ Der Host wählt die Database Capability aus den geladenen Plugins mit Manifest-T
 
 Der Process-Modus startet `ezf-plugin-worker`. `ProcessExecutorConfig` enthält den optionalen absoluten Pfad zum Worker-Binary, Sandbox-Einstellungen, eine explizite Worker-Umgebung sowie Cancellation-Grace und Shutdown-Timeout. `PluginHost` leitet diese Werte nicht aus EZF-spezifischen Umgebungsvariablen ab.
 
+Jeder Unix-Worker wird in einer eigenen Prozessgruppe gestartet. Dadurch bleiben terminalgesteuerte Signale wie `Ctrl+C` auf die Vordergrund-Prozessgruppe des Backends beschränkt. Der Backend-Shutdown kann so zunächst den IPC-Unload der Worker abschließen; anschließend reap’t der Host die Kindprozesse. Die Überwachung und gezielte Beendigung erfolgen weiterhin über die jeweilige PID.
+
 Der Process-Worker unterstützt aktuell folgende erzwungene Plattformprofile:
 
 - Linux `x86_64` und `aarch64`: `DomainPlugin` verwendet Landlock-Allowlisten für schreibgeschützte Dateisystempfade, ein privates beschreibbares Temp-Verzeichnis, seccomp, `no_new_privs`, Capability-Prüfungen, FD-Bereinigung und ausgewählte `RLIMIT`-Grenzen. `DataSourcePlugin` ergänzt Landlock-Regeln für TCP-Zielports. Diese Portregeln sind keine IP-Allowlist; Ziel-IPs und Nicht-TCP-Egress benötigen weiterhin externe Firewall-/Container-Regeln.

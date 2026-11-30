@@ -64,6 +64,8 @@ A host selects database capability from loaded plugins with manifest kind `DataS
 
 Process mode launches `ezf-plugin-worker`. `ProcessExecutorConfig` carries the optional absolute worker-binary path, sandbox settings, explicit worker environment, cancellation grace and shutdown timeout. `PluginHost` does not infer these values from EZF-specific environment variables.
 
+Each Unix worker is started in its own process group. This keeps terminal-generated signals such as `Ctrl+C` scoped to the backend foreground process group, allowing the backend shutdown hook to complete the worker IPC unload before the host reaps the child. The host continues to supervise and terminate each worker by PID.
+
 The process worker currently supports these enforced platform profiles:
 
 - Linux `x86_64` and `aarch64`: `DomainPlugin` uses Landlock read-only filesystem rules, a private writable temp directory, seccomp, `no_new_privs`, capability checks, inherited-FD reduction and selected `RLIMIT` controls. `DataSourcePlugin` adds Landlock TCP destination-port rules. These port rules are not an IP allowlist; destination IPs and non-TCP egress still require an external firewall/container policy.

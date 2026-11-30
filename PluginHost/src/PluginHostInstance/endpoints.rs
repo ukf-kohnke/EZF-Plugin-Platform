@@ -75,8 +75,9 @@ impl PluginHostInstance {
     }
 
     /// Dispatches only to plugins already loaded in this instance. It never starts discovery.
-    /// This is the preferred path for isolated tools such as `ezf-plugin-test-host`, where a
-    /// misspelled endpoint must not load unrelated libraries from a directory.
+    /// This is the preferred path for production HTTP routes, internal backend calls and isolated
+    /// tools such as `ezf-plugin-test-host`. A missing endpoint is reported without loading
+    /// unrelated libraries from the configured plugin directory.
     pub fn handle_loaded_endpoint(
         &self,
         request: PluginEndpointRequest

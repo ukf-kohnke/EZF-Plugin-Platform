@@ -64,13 +64,13 @@ Der Host wählt die Database Capability aus den geladenen Plugins mit Manifest-T
 
 Der Process-Modus startet `ezf-plugin-worker`. `ProcessExecutorConfig` enthält den optionalen absoluten Pfad zum Worker-Binary, Sandbox-Einstellungen, eine explizite Worker-Umgebung sowie Cancellation-Grace und Shutdown-Timeout. `PluginHost` leitet diese Werte nicht aus EZF-spezifischen Umgebungsvariablen ab.
 
-Der Linux-Worker unterstützt aktuell erzwungene Profile auf Linux `x86_64` und `aarch64`:
+Der Process-Worker unterstützt aktuell folgende erzwungene Plattformprofile:
 
-- `DomainPlugin`: Landlock-Allowlist für schreibgeschützte Dateisystempfade, privates beschreibbares Plugin-Temp-Verzeichnis, seccomp-Einschränkungen, `no_new_privs`, Capability-Prüfungen, Reduzierung geerbter Dateideskriptoren und ausgewählte `RLIMIT`-Grenzen. Datenbankzugriff muss über den Host-Capability-Broker erfolgen.
-- `DataSourcePlugin`: dieselben Basiseinschränkungen plus Landlock-Regeln für TCP-Zielports. Portregeln sind keine IP-Allowlist. Firewall-/Container-/Netzwerkregeln müssen Ziel-IPs und Nicht-TCP-Egress separat beschränken; der Worker kann nur prüfen, ob der Betreiber diese externe Kontrolle bestätigt hat.
-- `DevelopmentUnconfined`: expliziter Entwicklungs-/Testmodus ohne OS-Sandbox. Dies ist keine produktive Isolationsgrenze.
+- Linux `x86_64` und `aarch64`: `DomainPlugin` verwendet Landlock-Allowlisten für schreibgeschützte Dateisystempfade, ein privates beschreibbares Temp-Verzeichnis, seccomp, `no_new_privs`, Capability-Prüfungen, FD-Bereinigung und ausgewählte `RLIMIT`-Grenzen. `DataSourcePlugin` ergänzt Landlock-Regeln für TCP-Zielports. Diese Portregeln sind keine IP-Allowlist; Ziel-IPs und Nicht-TCP-Egress benötigen weiterhin externe Firewall-/Container-Regeln.
+- macOS: M1 implementiert `DomainPlugin` mit Seatbelt/SBPL, schreibgeschützten Dateisystem-Allowlisten, privatem beschreibbarem Temp-Verzeichnis, gesperrtem Netzwerk und gesperrter Prozesserzeugung, FD-Bereinigung sowie ausgewählten `RLIMIT`-Grenzen. `DataSourcePlugin` bleibt auf macOS bis zur separaten Egress-Implementierung in M2 bewusst nicht verfügbar. Apple kennzeichnet `sandbox_init` als veraltet und dokumentiert SBPL nicht als stabile Drittanbieter-Schnittstelle; die Policy muss deshalb auf jeder unterstützten macOS-Version validiert werden.
+- `DevelopmentUnconfined`: ein expliziter Entwicklungs-/Testmodus ohne OS-Sandbox. Dies ist keine produktive Isolationsgrenze.
 
-Der erzwungene Modus bricht geschlossen ab, wenn Betriebssystem oder Kernel die benötigten Primitive nicht bereitstellen. DataSource-Profile benötigen Landlock ABI 4 oder neuer. Der Worker erstellt keine cgroups und keinen User-Namespace, wechselt nicht die UID und erzwingt kein Gesamtlimit für temporären Speicher; dies bleibt Aufgabe des Deployments. Die exakten Umgebungsvariablen, Limits und unterstützten Kontrollen stehen in der [Worker-Dokumentation](PluginWorker/README_DE.md).
+Der erzwungene Modus bricht geschlossen ab, wenn das Betriebssystem die benötigten Primitive nicht bereitstellt. Linux-DataSource-Profile benötigen Landlock ABI 4 oder neuer. Der Worker erstellt keine cgroups und keinen User-Namespace, wechselt nicht die UID und erzwingt kein Gesamtlimit für temporären Speicher; dies bleibt eine externe Aufgabe. Die exakten Umgebungsvariablen, Limits und unterstützten Kontrollen stehen in der [Worker-Dokumentation](PluginWorker/README_DE.md).
 
 ## Eigenständiger Plugin-Testhost
 

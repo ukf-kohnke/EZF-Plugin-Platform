@@ -486,8 +486,12 @@ impl ProcessExecutor {
                             format!("could not encode trusted worker library paths: {error}")
                         )?;
                     // This is assembled only from canonical, operator-configured read-only paths;
-                    // arbitrary inherited LD_LIBRARY_PATH/LD_PRELOAD values are never propagated.
-                    command.env("LD_LIBRARY_PATH", paths);
+                    // arbitrary inherited loader overrides are never propagated.
+                    if cfg!(target_os = "macos") {
+                        command.env("DYLD_LIBRARY_PATH", paths);
+                    } else {
+                        command.env("LD_LIBRARY_PATH", paths);
+                    }
                 }
                 command.env("TMPDIR", &temp_directory);
                 command.env("HOME", &temp_directory);
@@ -1509,13 +1513,19 @@ fn configured_sandbox_launch(
         });
     }
 
-    if !cfg!(target_os = "linux") {
+    #[cfg(target_os = "macos")]
+    if profile == SandboxProfile::DataSourcePlugin {
         return Err(
-            format!(
-                "sandbox profile {profile:?} is enforced only on Linux; this platform must remain in explicit DevelopmentUnconfined mode"
-            )
+            "DataSourcePlugin enforced sandbox is not yet implemented on macOS; M1 supports DomainPlugin only (M2 adds macOS egress policy)".into(),
         );
     }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    return Err(
+        format!(
+            "sandbox profile {profile:?} is not implemented on this platform; use explicit DevelopmentUnconfined mode only for development"
+        )
+    );
 
     let mut library_paths = Vec::new();
     for path in &sandbox.library_paths {
@@ -1844,13 +1854,31 @@ fn startup_round_trip<T: serde::Serialize>(
             if !sandbox.sandbox_enforced {
                 return Err(format!("worker did not enforce sandbox profile {:?}", expected));
             }
-            for required in [
-                "prctl_no_new_privs",
-                "dumpable_disabled",
-                "effective_capabilities_zero",
-                "seccomp_process_creation_and_privilege_syscalls_restricted",
-                "seccomp_cross_process_signals_and_capability_mutation_denied",
-            ] {
+            let required_features: &[&str] = if cfg!(target_os = "macos") {
+                &[
+                    "seatbelt_sandbox_profile_applied",
+                    "seatbelt_filesystem_read_allowlist",
+                    "seatbelt_private_writable_temp_directory",
+                    "seatbelt_temp_path_ancestor_metadata_only",
+                    "seatbelt_network_access_denied",
+                    "seatbelt_process_creation_denied",
+                    "seatbelt_signal_delivery_denied",
+                    "worker_effective_uid_unprivileged",
+                    "rlimit_nofile_at_most_128",
+                    "rlimit_fsize_at_most_67108864",
+                    "rlimit_core_0",
+                    "inherited_file_descriptors_closed",
+                ]
+            } else {
+                &[
+                    "prctl_no_new_privs",
+                    "dumpable_disabled",
+                    "effective_capabilities_zero",
+                    "seccomp_process_creation_and_privilege_syscalls_restricted",
+                    "seccomp_cross_process_signals_and_capability_mutation_denied",
+                ]
+            };
+            for required in required_features {
                 if !sandbox.active_features.iter().any(|feature| feature == required) {
                     return Err(
                         format!(
@@ -1859,15 +1887,27 @@ fn startup_round_trip<T: serde::Serialize>(
                     );
                 }
             }
-            if !sandbox.active_features.iter().any(|feature| feature.starts_with("landlock_abi_")) {
+            if cfg!(target_os = "linux") &&
+                !sandbox.active_features.iter().any(|feature| feature.starts_with("landlock_abi_"))
+            {
                 return Err(
                     "worker reported enforced sandbox without active Landlock ABI".to_owned()
                 );
             }
-            let profile_feature = match expected {
-                SandboxProfile::DomainPlugin => "seccomp_direct_network_syscalls_denied",
-                SandboxProfile::DataSourcePlugin => "landlock_tcp_connect_port_allowlist",
-                SandboxProfile::DevelopmentUnconfined => unreachable!(),
+            let profile_feature = if cfg!(target_os = "macos") {
+                match expected {
+                    SandboxProfile::DomainPlugin => "seatbelt_network_access_denied",
+                    SandboxProfile::DataSourcePlugin => {
+                        return Err("macOS DataSourcePlugin sandbox is not implemented".into());
+                    }
+                    SandboxProfile::DevelopmentUnconfined => unreachable!(),
+                }
+            } else {
+                match expected {
+                    SandboxProfile::DomainPlugin => "seccomp_direct_network_syscalls_denied",
+                    SandboxProfile::DataSourcePlugin => "landlock_tcp_connect_port_allowlist",
+                    SandboxProfile::DevelopmentUnconfined => unreachable!(),
+                }
             };
             if !sandbox.active_features.iter().any(|feature| feature == profile_feature) {
                 return Err(

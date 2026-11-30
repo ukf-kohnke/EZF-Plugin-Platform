@@ -11,6 +11,7 @@ use PluginIpc::{
     LoadPluginControl,
     MessageType,
     PongControl,
+    ProtocolErrorControl,
     ResultControl,
     RuntimeLimits,
     SandboxProfile,
@@ -317,7 +318,7 @@ fn real_worker_process_loads_plugin_invokes_endpoint_and_shuts_down() -> io::Res
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn enforced_domain_sandbox_blocks_network_filesystem_and_process_creation_or_fails_closed() -> io::Result<()> {
     let plugin = build_real_plugin();
@@ -437,15 +438,33 @@ fn enforced_domain_sandbox_blocks_network_filesystem_and_process_creation_or_fai
         sandbox.sandbox_enforced,
         "worker must not report an enforced profile without applying it"
     );
-    for required in [
-        "prctl_no_new_privs",
-        "seccomp_direct_network_syscalls_denied",
-        "seccomp_process_creation_and_privilege_syscalls_restricted",
-        "seccomp_cross_process_signals_and_capability_mutation_denied",
-        "effective_capabilities_zero",
-        "inherited_file_descriptors_closed",
-        "landlock_private_writable_temp_directory",
-    ] {
+    let required_features: &[&str] = if cfg!(target_os = "macos") {
+        &[
+            "seatbelt_sandbox_profile_applied",
+            "seatbelt_filesystem_read_allowlist",
+            "seatbelt_private_writable_temp_directory",
+            "seatbelt_temp_path_ancestor_metadata_only",
+            "seatbelt_network_access_denied",
+            "seatbelt_process_creation_denied",
+            "seatbelt_signal_delivery_denied",
+            "worker_effective_uid_unprivileged",
+            "rlimit_nofile_at_most_128",
+            "rlimit_fsize_at_most_67108864",
+            "rlimit_core_0",
+            "inherited_file_descriptors_closed",
+        ]
+    } else {
+        &[
+            "prctl_no_new_privs",
+            "seccomp_direct_network_syscalls_denied",
+            "seccomp_process_creation_and_privilege_syscalls_restricted",
+            "seccomp_cross_process_signals_and_capability_mutation_denied",
+            "effective_capabilities_zero",
+            "inherited_file_descriptors_closed",
+            "landlock_private_writable_temp_directory",
+        ]
+    };
+    for required in required_features {
         assert!(
             sandbox.active_features.iter().any(|feature| feature == required),
             "missing sandbox feature {required}: {:?}",
@@ -533,6 +552,7 @@ fn enforced_domain_sandbox_blocks_network_filesystem_and_process_creation_or_fai
         true,
         "plugins must not signal the backend or other processes: {response_body}"
     );
+    #[cfg(target_os = "linux")]
     assert_eq!(
         response_body["capability_mutation_denied"],
         true,

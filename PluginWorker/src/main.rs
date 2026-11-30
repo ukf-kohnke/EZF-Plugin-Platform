@@ -1,8 +1,8 @@
 //! Process-backed worker with ABI V2 capability callbacks bridged over private IPC.
 //!
-//! This binary supports an explicitly opted-in DevelopmentUnconfined profile and Linux-first
-//! enforced DomainPlugin/DataSourcePlugin profiles. Enforced profiles fail closed when required
-//! kernel primitives are missing. The worker is single-flight: it
+//! This binary supports an explicitly opted-in DevelopmentUnconfined profile, Linux enforced
+//! DomainPlugin/DataSourcePlugin profiles, and a macOS Seatbelt DomainPlugin profile. Enforced
+//! profiles fail closed when required operating-system primitives are missing. The worker is single-flight: it
 //! executes one plugin callback at a time, while DB callbacks perform a correlated IPC exchange
 //! and logs are forwarded to the supervisor.
 
@@ -436,6 +436,113 @@ mod unix_worker {
         })
     }
 
+    /// Resolve plugin paths before sandbox activation and persist the resolved values for the
+    /// subsequent LoadPlugin phase. The sandbox is built from canonical paths; using unresolved
+    /// aliases afterwards (notably /var on macOS) can make an otherwise allowed file appear
+    /// inaccessible once Seatbelt is active.
+    fn normalize_enforced_plugin_paths(
+        plugin_path: &mut String,
+        plugin_directory: &mut String,
+    ) -> Result<(), String> {
+        let requested_plugin_path = PathBuf::from(plugin_path.as_str());
+        if !requested_plugin_path.is_absolute() {
+            return Err("plugin_path must be an absolute path to an existing library".into());
+        }
+        let canonical_plugin_path = requested_plugin_path.canonicalize().map_err(|error| {
+            format!(
+                "could not resolve plugin_path {} before sandbox activation: {error}",
+                requested_plugin_path.display()
+            )
+        })?;
+        if !canonical_plugin_path.is_file() {
+            return Err(format!(
+                "plugin_path must resolve to an existing regular library: {}",
+                canonical_plugin_path.display()
+            ));
+        }
+
+        let requested_plugin_directory = if plugin_directory.is_empty() {
+            canonical_plugin_path
+                .parent()
+                .ok_or("plugin_path has no parent directory")?
+                .to_path_buf()
+        } else {
+            PathBuf::from(plugin_directory.as_str())
+        };
+        if !requested_plugin_directory.is_absolute() {
+            return Err("plugin_directory must be an absolute path".into());
+        }
+        let canonical_plugin_directory = requested_plugin_directory
+            .canonicalize()
+            .map_err(|error| {
+                format!(
+                    "could not resolve plugin_directory {} before sandbox activation: {error}",
+                    requested_plugin_directory.display()
+                )
+            })?;
+        if !canonical_plugin_directory.is_dir() {
+            return Err(format!(
+                "plugin_directory must resolve to an existing directory: {}",
+                canonical_plugin_directory.display()
+            ));
+        }
+        if canonical_plugin_path.parent() != Some(canonical_plugin_directory.as_path()) {
+            return Err(
+                "plugin library must be an immediate child of the authorized plugin directory".into(),
+            );
+        }
+
+        *plugin_path = canonical_plugin_path
+            .to_str()
+            .ok_or("canonical plugin_path is not valid UTF-8")?
+            .to_owned();
+        *plugin_directory = canonical_plugin_directory
+            .to_str()
+            .ok_or("canonical plugin_directory is not valid UTF-8")?
+            .to_owned();
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod path_normalization_tests {
+        use super::normalize_enforced_plugin_paths;
+        use std::fs;
+        use std::os::unix::fs::symlink;
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[test]
+        fn normalizes_symlinked_plugin_paths_before_sandboxing() {
+            static COUNTER: AtomicUsize = AtomicUsize::new(0);
+            let root = std::env::temp_dir().join(format!(
+                "ezf-worker-path-normalization-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            let real_directory = root.join("real");
+            let alias_directory = root.join("alias");
+            fs::create_dir_all(&real_directory).expect("real plugin directory must be created");
+            symlink(&real_directory, &alias_directory).expect("directory symlink must be created");
+            let real_plugin = real_directory.join("libfixture.dylib");
+            fs::write(&real_plugin, b"fixture").expect("fixture file must be created");
+
+            let mut plugin_path = alias_directory
+                .join("libfixture.dylib")
+                .to_string_lossy()
+                .into_owned();
+            let mut plugin_directory = alias_directory.to_string_lossy().into_owned();
+            normalize_enforced_plugin_paths(&mut plugin_path, &mut plugin_directory)
+                .expect("symlinked plugin paths must normalize successfully");
+
+            assert_eq!(PathBuf::from(plugin_path), real_plugin.canonicalize().unwrap());
+            assert_eq!(
+                PathBuf::from(plugin_directory),
+                real_directory.canonicalize().unwrap()
+            );
+            fs::remove_dir_all(&root).expect("fixture directory must be removed");
+        }
+    }
+
     fn serve(stream: &mut UnixStream, launch: &WorkerLaunchConfig) -> Result<(), String> {
         let mut limits = FrameLimits::default();
         let mut core: Option<PluginExecutionCore::PluginExecutionCore> = None;
@@ -496,7 +603,7 @@ mod unix_worker {
                 )?;
                 return Err("expected Initialize after Hello".into());
             }
-            let init: InitializeControl = decode_control(&init_frame)?;
+            let mut init: InitializeControl = decode_control(&init_frame)?;
             if init.protocol_major != IPC_MAJOR_VERSION || init.protocol_minor != IPC_MINOR_VERSION {
                 send_protocol_error(
                     stream,
@@ -526,6 +633,25 @@ mod unix_worker {
                     limits
                 )?;
                 return Err("max_concurrent_calls must be at least one".into());
+            }
+            // Seatbelt/Landlock rules are generated from canonical paths. Keep the same canonical
+            // paths in the initialization state: using the caller's original path after applying
+            // the sandbox can fail when it contains symlinked components (for example macOS
+            // /var -> /private/var). Resolve and validate these paths before confinement.
+            if launch.profile != PluginIpc::SandboxProfile::DevelopmentUnconfined {
+                if let Err(message) = normalize_enforced_plugin_paths(
+                    &mut init.plugin_path,
+                    &mut init.plugin_directory,
+                ) {
+                    send_protocol_error(
+                        stream,
+                        init_frame.request_id,
+                        IpcErrorCode::SandboxSetupFailed,
+                        &message,
+                        limits
+                    )?;
+                    return Err(format!("invalid enforced plugin paths: {message}"));
+                }
             }
             // The host may tighten the default protocol limit, but cannot increase it through
             // configuration. Subsequent frames are checked against this negotiated maximum.

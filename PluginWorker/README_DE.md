@@ -14,15 +14,26 @@ ezf-plugin-worker --ipc-socket /absoluter/pfad/zu/private.sock --allow-unconfine
 
 Der Host muss zusätzlich `EZF_PLUGIN_ALLOW_UNCONFINED=1` freigeben. Dieser Modus meldet `sandbox_enforced = false` und stellt keine produktive Sicherheitsgrenze dar.
 
-## Erzwungene Linux-Profile
+## Erzwungene Plattformprofile
 
-Erzwungene Profile werden auf Linux `x86_64` und `aarch64` unterstützt. Der Worker richtet die Sandbox vor dem Laden von Plugin-Code ein, meldet aktive bzw. fehlende Kontrollen über `SandboxReady` und beendet sich bei einem Setup-Fehler, statt still auf ungeschützte Ausführung zurückzufallen.
+Der Worker richtet die Sandbox vor dem Laden von Plugin-Code ein, meldet aktive bzw. fehlende Kontrollen über `SandboxReady` und beendet sich bei einem Setup-Fehler, statt still auf ungeschützte Ausführung zurückzufallen.
 
-- `DomainPlugin`: Landlock-Allowlist für schreibgeschützte Dateisystempfade, privates beschreibbares Plugin-Temp-Verzeichnis, seccomp-Einschränkungen für direkte Netzwerkzugriffe, Prozess-Erzeugung, Privileg-/Capability-Änderungen und Cross-Process-Signale, `no_new_privs`, Capability-Prüfung, Reduzierung geerbter Dateideskriptoren und `RLIMIT`-Grenzen. Datenbankzugriff muss über den Host-Capability-Broker laufen.
-- `DataSourcePlugin`: dieselben Dateisystem-/Prozess-Einschränkungen sowie Landlock-Allowlist für TCP-Zielports. Die IP-basierte Egress-Allowlist und Einschränkungen für Nicht-TCP-Verkehr **müssen durch Firewall, Container oder Netzwerk-Namespace des Deployments** erzwungen werden. Der Worker prüft nur, ob der Betreiber diese Anforderung bestätigt hat; die Firewall-Regeln kann er nicht verifizieren.
-- Erzwungene Profile werden auf Nicht-Linux-Systemen abgelehnt. Ein Linux-Kernel ohne benötigte Landlock-ABI oder seccomp-Unterstützung wird ebenfalls abgelehnt. DataSource benötigt für TCP-Portregeln Landlock ABI 4 oder neuer.
+### Linux (`x86_64`, `aarch64`)
 
-Der Worker muss als Nicht-Root-Benutzer und mit leeren Linux-Capability-Sets laufen. Dafür sollte eine dedizierte Worker-Identität bzw. ein User-Namespace des Deployments verwendet werden, sofern möglich. Der Worker meldet außerdem Deployment-Anforderungen für cgroup-CPU-/Speichergrenzen und ein Gesamtlimit für das Temp-Dateisystem. `RLIMIT_FSIZE` begrenzt jede einzelne Datei, nicht den gesamten Temp-Speicher. Diese externen Kontrollen gelten daher nicht automatisch als aktiv.
+- `DomainPlugin`: Landlock-Allowlist für schreibgeschützte Dateisystempfade, privates beschreibbares Plugin-Temp-Verzeichnis, seccomp-Einschränkungen für direkte Netzwerkzugriffe, Prozess-Erzeugung, Privileg-/Capability-Änderungen und Cross-Process-Signale, `no_new_privs`, Capability-Prüfung, FD-Bereinigung und `RLIMIT`-Grenzen. Datenbankzugriff muss über den Host-Capability-Broker laufen.
+- `DataSourcePlugin`: dieselben Dateisystem-/Prozess-Einschränkungen sowie Landlock-Allowlist für TCP-Zielports. Die IP-basierte Egress-Allowlist und Einschränkungen für Nicht-TCP-Verkehr **müssen durch Firewall, Container oder Netzwerk-Namespace des Deployments** erzwungen werden. Der Worker prüft nur, ob der Betreiber diese Anforderung bestätigt hat; die Firewall-Regeln kann er nicht verifizieren. DataSource benötigt für TCP-Portregeln Landlock ABI 4 oder neuer.
+
+Der Worker muss als Nicht-Root-Benutzer und mit leeren Linux-Capability-Sets laufen.
+
+### macOS (M1: nur `DomainPlugin`)
+
+Der Worker aktiviert vor dem Laden der Plugin-Shared-Library ein Default-Deny-Seatbelt-/SBPL-Profil prozessintern über `sandbox_init()`. Lesender Dateizugriff ist auf macOS-Runtime-Verzeichnisse, das konfigurierte Plugin-Verzeichnis und explizit konfigurierte Read-/Library-Pfade begrenzt. Schreibzugriff besteht nur auf das private Temp-Verzeichnis. Für die Auflösung seines absoluten Pfads erhält Seatbelt auf den Pfad-Referenzverzeichnissen ausschließlich Metadaten-/Existenzzugriff (`path-ancestors`), jedoch keinen Dateiinhalt- oder Verzeichnislisten-Zugriff. Netzwerkoperationen, Prozessausführung und Prozesserzeugung werden verweigert. Zusätzlich schließt der Worker geerbte Dateideskriptoren und setzt `RLIMIT_CORE=0`, `RLIMIT_NOFILE=128` sowie `RLIMIT_FSIZE=64 MiB`.
+
+`DataSourcePlugin` wird unter macOS in M1 bewusst abgelehnt: Seatbelt stellt nicht dieselbe Landlock-Allowlist für TCP-Zielports bereit. Die separate macOS-Egress-Policy ist Teil von M2. Drittanbieter-Dynamic-Libraries müssen über `ProcessExecutorConfig.sandbox.library_paths` bzw. `EZF_PLUGIN_SANDBOX_LIBRARY_PATHS` freigegeben werden; der Host übergibt diese Pfade unter macOS über `DYLD_LIBRARY_PATH`.
+
+**Kompatibilitätshinweis:** Apple kennzeichnet `sandbox_init()` als veraltet und veröffentlicht SBPL nicht als stabile Drittanbieter-Policy-Sprache. Bei Fehlern beim Kompilieren oder Aktivieren des Profils bricht der Worker geschlossen ab. Vor dem Einsatz muss die Implementierung dennoch gegen jede unterstützte macOS-Version und Architektur getestet werden.
+
+CPU-/Speichergrenzen und eine Gesamtquote für Temp-Speicher bleiben auf beiden Plattformen externe Kontrollen. `RLIMIT_FSIZE` begrenzt jede einzelne Datei, nicht den gesamten Temp-Speicher. Der Worker legt keine dedizierte UID an und ändert die aktuelle Identität nicht.
 
 ## Host-Konfiguration
 
@@ -39,7 +50,7 @@ Für eine Entwicklungs-/Staging-Installation, die ausschließlich Domain-Plugins
 Der Dateisystem- und Bibliothekszugriff des Workers ist ausdrücklich zu konfigurieren:
 
 - `EZF_PLUGIN_SANDBOX_READ_PATHS`: durch das Betriebssystem getrennte Liste konkreter Konfigurationsdateien oder eng begrenzter Verzeichnisse. Pfade werden schreibgeschützt freigegeben und erhalten nicht automatisch Rechte zum Laden dynamischer Bibliotheken. `/`, `/proc`, `/sys`, `/dev`, `/run` sowie breite `/etc`, `/home`, `/root`, `/var` und `/tmp`-Wurzeln werden abgelehnt.
-- `EZF_PLUGIN_SANDBOX_LIBRARY_PATHS`: Liste vertrauenswürdiger dynamischer Bibliotheksverzeichnisse, die nicht für Gruppe/Welt beschreibbar sein dürfen. Nur diese Pfade werden zum Aufbau von `LD_LIBRARY_PATH` verwendet; geerbte Loader-Overrides werden nicht übernommen.
+- `EZF_PLUGIN_SANDBOX_LIBRARY_PATHS`: Liste vertrauenswürdiger dynamischer Bibliotheksverzeichnisse, die nicht für Gruppe/Welt beschreibbar sein dürfen. Nur diese Pfade werden zum Aufbau von `LD_LIBRARY_PATH` (Linux) bzw. `DYLD_LIBRARY_PATH` (macOS) verwendet; geerbte Loader-Overrides werden nicht übernommen.
 - `EZF_PLUGIN_WORKER_ENV_ALLOWLIST`: kommaseparierte Liste explizit zu übergebender Umgebungsvariablen. Loader-Overrides, `EZF_PLUGIN_*`, `PATH`, `HOME`, `TMPDIR`, `TMP`, `TEMP` und `RUSTFLAGS` sind verboten. Secret-/Datenbank-ähnliche Namen werden für Domain-Plugins ebenfalls abgelehnt. Der Host setzt `HOME` und `TMPDIR` auf das private Temp-Verzeichnis. DataSource-Secrets sollen nur für dieses Profil und nur bei betrieblicher Notwendigkeit freigegeben werden.
 
 Für DataSource-Plugins:
@@ -53,11 +64,9 @@ Die TCP-Portliste wird durch Landlock (ABI 4+) erzwungen, stellt aber keine IP-A
 
 ## Ressourcen- und Isolationsgrenzen
 
-Der Worker setzt `RLIMIT_CORE=0`, `RLIMIT_NOFILE=128` und `RLIMIT_FSIZE=64 MiB` (jeweils nur, wenn dadurch keine bereits strengere Grenze gelockert wird), aktiviert `PR_SET_DUMPABLE=0` und `PR_SET_NO_NEW_PRIVS=1` und schließt geerbte Dateideskriptoren bis auf Standardkanäle und IPC-Verbindungen.
+Beide Plattformimplementierungen setzen `RLIMIT_CORE=0`, `RLIMIT_NOFILE=128` und `RLIMIT_FSIZE=64 MiB` (jeweils nur, wenn dadurch keine bereits strengere Grenze gelockert wird) und schließen geerbte Dateideskriptoren bis auf Standardkanäle und IPC-Verbindungen. Linux aktiviert zusätzlich `PR_SET_DUMPABLE=0` und `PR_SET_NO_NEW_PRIVS=1` und prüft leere Linux-Capability-Sets. macOS verwendet Seatbelt als OS-Policy-Grenze; ein direktes Äquivalent für diese Linux-`prctl`- und Capability-Kontrollen existiert dort nicht.
 
-Der Worker richtet keine cgroups ein, erzeugt keinen User-Namespace, ändert nicht die UID, mountet kein privates Dateisystem und setzt kein Gesamtlimit für temporären Speicher. Diese Kontrollen müssen vom Deployment bereitgestellt werden und bleiben in `SandboxReady.missing_features` sichtbar.
-
-Landlock und seccomp sind Defense-in-Depth und keine vollständige virtuelle Maschine. Insbesondere ist die generische SQL-Policy des Host-Capability-Brokers eine separate Autorisierungsgrenze. `sandbox_enforced = true` allein beweist nicht, dass Firewall-, cgroup-, UID-/User-Namespace- und Temp-Quota-Kontrollen aktiv sind.
+Der Worker richtet keine cgroups ein, erzeugt keinen User-Namespace, ändert nicht die UID, mountet kein privates Dateisystem und setzt kein Gesamtlimit für temporären Speicher. Diese Kontrollen müssen extern bereitgestellt werden und bleiben in `SandboxReady.missing_features` sichtbar. Landlock/seccomp und Seatbelt sind Defense-in-Depth und keine vollständige virtuelle Maschine. Die generische SQL-Policy des Host-Capability-Brokers bleibt eine separate Autorisierungsgrenze.
 
 ## Integrationstests
 
@@ -68,4 +77,4 @@ cargo test -p PluginWorker --test process_integration -- --test-threads=1
 cargo test -p PluginHost --test dynamic_library_loader -- --test-threads=1
 ```
 
-Der Linux-Integrationstest prüft entweder, dass Netzwerk-, Datei-, Prozess-, Signal- und Capability-Operationen blockiert und private Temp-Schreibzugriffe erlaubt werden, oder dass der Worker bei fehlender Kernel-Funktion geschlossen abbricht. Die Tests sollten auf jeder unterstützten Linux-Architektur und in der Zielumgebung ausgeführt werden.
+Der Linux-Integrationstest prüft entweder, dass Netzwerk-, Datei-, Prozess-, Signal- und Capability-Operationen blockiert und private Temp-Schreibzugriffe erlaubt werden, oder dass der Worker bei fehlender Kernel-Funktion geschlossen abbricht. Der macOS-Integrationstest muss zusätzlich gesperrte Netzwerk-/Prozessoperationen, Dateisystem-Allowlist, dynamisches Laden des Plugins, IPC-Kanal und private Temp-Schreibzugriffe auf jeder unterstützten macOS-Version und Architektur prüfen.

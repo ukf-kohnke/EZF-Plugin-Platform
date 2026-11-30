@@ -18,11 +18,13 @@ ezf-plugin-worker --ipc-socket /absolute/path/to/private.sock --allow-unconfined
 The host must separately opt in with `EZF_PLUGIN_ALLOW_UNCONFINED=1`. This mode reports
 `sandbox_enforced = false`; it is not a production security boundary.
 
-## Enforced Linux profiles
+## Enforced platform profiles
 
-Enforced profiles are supported on Linux x86_64 and aarch64. The worker installs the sandbox
-before loading plugin code, reports the active/missing controls over `SandboxReady`, and exits on
-setup failure rather than silently falling back to unconfined execution.
+The worker installs an enforced sandbox before loading plugin code, reports active/missing controls
+over `SandboxReady`, and exits on setup failure rather than silently falling back to unconfined
+execution.
+
+### Linux (`x86_64`, `aarch64`)
 
 - `DomainPlugin`: Landlock read-only filesystem allowlist, private writable plugin temp directory,
   seccomp restrictions on direct networking, process creation, privilege/capability changes and
@@ -32,14 +34,34 @@ setup failure rather than silently falling back to unconfined execution.
   allowlisting. Its IP-level egress allowlist and any non-TCP egress restriction **must be enforced
   by the deployment firewall/container/network namespace**. The worker only checks that the
   operator acknowledged this requirement; it cannot verify the firewall rules.
-- Non-Linux enforced mode is rejected. A Linux kernel without the required Landlock ABI or seccomp
-  support is rejected. DataSource requires Landlock ABI 4 or later for TCP port rules.
 
-The worker must run as a non-root user with all Linux capability sets empty. Configure it under a
-dedicated worker identity/user namespace where feasible. The worker also reports deployment-managed
-requirements for cgroup CPU/memory limits and a total quota for the temp filesystem. `RLIMIT_FSIZE`
-limits each individual file, not total temp storage. The status is therefore not a claim that these
-external controls are active.
+The worker must run as a non-root user with all Linux capability sets empty. DataSource requires
+Landlock ABI 4 or later for TCP port rules.
+
+### macOS (M1: `DomainPlugin` only)
+
+The worker applies a default-deny Seatbelt/SBPL profile in-process with `sandbox_init()` before the
+plugin shared library is loaded. It permits read access to macOS runtime locations, the configured
+plugin directory and explicit read/library paths; plugin writes are limited to the private temp
+directory. Only metadata/existence checks (`path-ancestors`), not directory listing or file-content
+reads, are permitted on the ancestors needed to resolve the temp path. Network operations,
+process execution and process creation are denied. The worker also
+closes inherited descriptors and applies `RLIMIT_CORE=0`, `RLIMIT_NOFILE=128` and
+`RLIMIT_FSIZE=64 MiB`.
+
+`DataSourcePlugin` is deliberately rejected on macOS in M1: Seatbelt does not provide the same
+Landlock TCP destination-port allowlist, and the separate macOS egress policy is part of M2.
+Third-party dynamic dependencies must be added to `ProcessExecutorConfig.sandbox.library_paths`
+(or the corresponding `EZF_PLUGIN_SANDBOX_LIBRARY_PATHS` setting); the host passes these using
+`DYLD_LIBRARY_PATH` on macOS.
+
+**Compatibility caveat:** Apple marks `sandbox_init()` deprecated and does not publish SBPL as a
+stable third-party policy language. The implementation therefore fails closed on profile-compile
+or activation errors, but it must be integration-tested against every macOS version shipped.
+
+Both platforms report CPU/memory controls and a total temp-storage quota as missing because the
+worker does not configure those limits. `RLIMIT_FSIZE` limits each individual file, not total temp
+storage. The worker does not create a dedicated UID or change the current identity.
 
 ## Host configuration
 
@@ -63,7 +85,7 @@ Optional worker file/library access is explicit:
   are rejected.
 - `EZF_PLUGIN_SANDBOX_LIBRARY_PATHS`: OS path-list separated list of trusted, non-group/world-
   writable library directories. These are the only paths used to synthesize the worker's
-  `LD_LIBRARY_PATH`; inherited loader overrides are not copied.
+  `LD_LIBRARY_PATH` on Linux or `DYLD_LIBRARY_PATH` on macOS; inherited loader overrides are not copied.
 - `EZF_PLUGIN_WORKER_ENV_ALLOWLIST`: comma-separated names of environment variables to pass to
   enforced workers. Loader overrides, `EZF_PLUGIN_*`, `PATH`, `HOME`, `TMPDIR`, `TMP`, `TEMP` and `RUSTFLAGS`
   are prohibited. Secret/database-like environment names are also rejected for Domain plugins.
@@ -84,16 +106,18 @@ be guaranteed, use a separate DataSource container/service or DB broker instead.
 
 ## Resource and isolation limits
 
-The worker applies `RLIMIT_CORE=0`, `RLIMIT_NOFILE=128` and `RLIMIT_FSIZE=64 MiB` (only lowering any
-stricter inherited limit), sets `PR_SET_DUMPABLE=0` and `PR_SET_NO_NEW_PRIVS=1`, and closes inherited
-file descriptors except standard descriptors and the worker IPC channels. It does not set cgroups,
-create a user namespace, change UID, mount a private filesystem, or impose a total temp-storage
-quota. Those controls must be configured by deployment and remain in `SandboxReady.missing_features`.
+Both platform implementations apply `RLIMIT_CORE=0`, `RLIMIT_NOFILE=128` and
+`RLIMIT_FSIZE=64 MiB` (only lowering any stricter inherited limit), and close inherited file
+descriptors except standard descriptors and the worker IPC channels. Linux additionally sets
+`PR_SET_DUMPABLE=0` and `PR_SET_NO_NEW_PRIVS=1` and verifies empty Linux capability sets. macOS
+uses Seatbelt as its OS policy boundary; it has no direct equivalent for those Linux `prctl` and
+capability controls.
 
-Landlock and seccomp are defense-in-depth, not a complete virtual machine. In particular, the host
-capability broker's generic SQL policy is a separate authorization boundary: process isolation does
-not make arbitrary SQL safe. Do not treat `sandbox_enforced = true` alone as proof that deployment
-firewall, cgroup, UID/user-namespace and temp-quota controls are active.
+The worker does not set cgroups, create a user namespace, change UID, mount a private filesystem,
+or impose a total temp-storage quota. Those controls must be provided externally and remain in
+`SandboxReady.missing_features`. Landlock/seccomp and Seatbelt are OS-level defense-in-depth, not
+a complete virtual machine. The host capability broker's generic SQL policy remains a separate
+authorization boundary: process isolation does not make arbitrary SQL safe.
 
 ## Integration tests
 
@@ -105,6 +129,7 @@ cargo test -p PluginHost --test dynamic_library_loader -- --test-threads=1
 ```
 
 The Linux integration test either verifies denied network/file/process/signal/capability operations
-and allowed private-temp writes, or verifies that the worker fails closed when a required kernel
-primitive is unavailable. Run the tests on every supported Linux architecture and in the target
-container image before enabling enforced mode for a plugin.
+and allowed private-temp writes, or verifies fail-closed behavior when a required kernel primitive
+is unavailable. The macOS integration test must additionally verify denied network/process
+operations, the filesystem allowlist, plugin dynamic loading, the IPC channel and private-temp
+writes on each supported macOS release and architecture before enabling M1 for a plugin.

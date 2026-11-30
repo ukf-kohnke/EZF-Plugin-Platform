@@ -1,9 +1,9 @@
 [package]
 name = "PluginWorker"
-version = "1.0.3"
+version = "1.0.4"
 edition.workspace = true
 license.workspace = true
-description = "Process-isolated EZF plugin worker with Linux enforced sandbox profiles"
+description = "Process-isolated EZF plugin worker with Linux and macOS enforced sandbox profiles"
 repository = "https://github.com/ukf-kohnke/EZF-Plugin-Platform.git"
 publish = false
 
@@ -24,5 +24,5 @@ PluginContracts = { path = "../Plugin-SDK/PluginContracts" }
 name = "ezf-plugin-worker"
 path = "src/main.rs"
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 libc = "0.2.191"

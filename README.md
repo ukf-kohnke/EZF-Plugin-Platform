@@ -64,13 +64,13 @@ A host selects database capability from loaded plugins with manifest kind `DataS
 
 Process mode launches `ezf-plugin-worker`. `ProcessExecutorConfig` carries the optional absolute worker-binary path, sandbox settings, explicit worker environment, cancellation grace and shutdown timeout. `PluginHost` does not infer these values from EZF-specific environment variables.
 
-The Linux worker currently supports enforced profiles on Linux `x86_64` and `aarch64`:
+The process worker currently supports these enforced platform profiles:
 
-- `DomainPlugin`: Landlock read-only filesystem allowlist, private writable temporary directory, seccomp restrictions, `no_new_privs`, capability checks, inherited-file-descriptor reduction and selected `RLIMIT` controls. Database access must go through the host capability broker.
-- `DataSourcePlugin`: the same base restrictions plus Landlock TCP destination-port rules. Port rules are not an IP allowlist. Firewall/container/network policy must separately restrict destination IPs and non-TCP egress; the worker can verify only that the operator acknowledged this external control.
+- Linux `x86_64` and `aarch64`: `DomainPlugin` uses Landlock read-only filesystem rules, a private writable temp directory, seccomp, `no_new_privs`, capability checks, inherited-FD reduction and selected `RLIMIT` controls. `DataSourcePlugin` adds Landlock TCP destination-port rules. These port rules are not an IP allowlist; destination IPs and non-TCP egress still require an external firewall/container policy.
+- macOS: M1 implements `DomainPlugin` using Seatbelt/SBPL, read-only filesystem allowlists, a private writable temp directory, denied network/process creation, inherited-FD reduction and selected `RLIMIT` controls. `DataSourcePlugin` remains deliberately unsupported on macOS until M2 implements a separate egress policy. Apple documents `sandbox_init` as deprecated and does not document SBPL as a stable third-party interface; validate the policy on each supported macOS release before production use.
 - `DevelopmentUnconfined`: an explicit development/test mode without an OS sandbox. It is not a production isolation boundary.
 
-Enforced mode fails closed when the platform/kernel does not provide the required primitives. DataSource profiles require Landlock ABI 4 or later. The worker does not create cgroups or a user namespace, change UID, or enforce a total temporary-storage quota; those remain deployment responsibilities. See [Plugin Worker](PluginWorker/README.md) for the exact environment variables, limits, and supported controls.
+Enforced mode fails closed when the platform does not provide the required primitives. Linux DataSource profiles require Landlock ABI 4 or later. The worker does not create cgroups or a user namespace, change UID, or enforce a total temporary-storage quota; those remain external responsibilities. See [Plugin Worker](PluginWorker/README.md) for the exact environment variables, limits, and supported controls.
 
 ## Standalone plugin test host
 

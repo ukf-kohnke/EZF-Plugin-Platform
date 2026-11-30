@@ -310,11 +310,16 @@ impl IPlugin for PluginHostIntegration {
                     ::new("/bin/true")
                     .status()
                     .is_err();
-                // Signal syscalls are denied so a same-UID plugin cannot signal the backend or a
-                // neighbouring process when the deployment has not yet assigned a dedicated UID.
+                // Signal 0 only probes process existence/permission; it does not deliver a
+                // signal and is therefore not a useful cross-process delivery test on macOS.
+                // SIGURG is ignored by default and is harmless if a policy regression lets it
+                // through, while still exercising the kernel's signal-delivery authorization.
+                let parent_pid = unsafe { libc::getppid() };
+                let signal_result = unsafe { libc::kill(parent_pid, libc::SIGURG) };
+                let signal_error = std::io::Error::last_os_error();
                 let cross_process_signal_denied =
-                    (unsafe { libc::kill(std::process::id() as libc::pid_t, 0) }) == -1 &&
-                    std::io::Error::last_os_error().kind() == std::io::ErrorKind::PermissionDenied;
+                    signal_result == -1 &&
+                    signal_error.kind() == std::io::ErrorKind::PermissionDenied;
                 // Seccomp rejects capability-set mutation before the kernel examines arguments.
                 #[cfg(target_os = "linux")]
                 let capability_mutation_denied =
@@ -328,19 +333,38 @@ impl IPlugin for PluginHostIntegration {
                     std::io::Error::last_os_error().kind() == std::io::ErrorKind::PermissionDenied;
                 #[cfg(not(target_os = "linux"))]
                 let capability_mutation_denied = false;
-                let temp_path = std::env
-                    ::temp_dir()
-                    .join(format!("ezf-sandbox-probe-{}.tmp", std::process::id()));
-                let temp_write_allowed = match
-                    OpenOptions::new().write(true).create_new(true).open(&temp_path)
-                {
-                    Ok(mut file) => {
-                        let written = file.write_all(b"sandbox-temp-ok").is_ok();
-                        drop(file);
-                        let removed = std::fs::remove_file(&temp_path).is_ok();
-                        written && removed
-                    }
-                    Err(_) => false,
+                // The host sets TMPDIR to the exact private directory granted by Seatbelt.
+                // Read it explicitly so this probe validates that path rather than relying on
+                // any platform-specific fallback behavior of std::env::temp_dir().
+                let temp_directory = std::env::var_os("TMPDIR").map(PathBuf::from);
+                let temp_path = temp_directory.as_ref().map(|directory|
+                    directory.join(format!("ezf-sandbox-probe-{}.tmp", std::process::id()))
+                );
+                let (temp_write_allowed, temp_write_error) = match temp_path.as_ref() {
+                    None => (false, Some("TMPDIR is not set by the worker host".to_owned())),
+                    Some(path) => match OpenOptions::new().write(true).create_new(true).open(path) {
+                        Ok(mut file) => {
+                            let write_result = file.write_all(b"sandbox-temp-ok");
+                            drop(file);
+                            let remove_result = std::fs::remove_file(path);
+                            let mut errors = Vec::new();
+                            if let Err(error) = write_result {
+                                errors.push(format!("write failed: {error}"));
+                            }
+                            if let Err(error) = remove_result {
+                                errors.push(format!("remove failed: {error}"));
+                            }
+                            let error = if errors.is_empty() {
+                                None
+                            } else {
+                                Some(errors.join("; "))
+                            };
+                            (error.is_none(), error)
+                        }
+                        Err(error) => {
+                            (false, Some(format!("create {} failed: {error}", path.display())))
+                        }
+                    },
                 };
                 PluginEndpointResponse::json(
                     200,
@@ -349,8 +373,14 @@ impl IPlugin for PluginHostIntegration {
                     "restricted_file_denied": restricted_file_denied,
                     "process_creation_denied": process_creation_denied,
                     "cross_process_signal_denied": cross_process_signal_denied,
+                    "signal_probe_error": if signal_result == -1 {
+                        Some(signal_error.to_string())
+                    } else {
+                        None
+                    },
                     "capability_mutation_denied": capability_mutation_denied,
                     "temp_write_allowed": temp_write_allowed,
+                    "temp_write_error": temp_write_error,
                 })
                 )
             }

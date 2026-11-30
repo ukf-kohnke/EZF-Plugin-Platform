@@ -1,11 +1,12 @@
-//! Linux-first OS sandbox for the process-isolated plugin worker.
+//! Platform-specific OS sandbox for the process-isolated plugin worker.
 //!
-//! The enforced profiles combine Landlock filesystem/network restrictions, seccomp syscall
-//! filtering, `no_new_privs`, inherited-FD reduction, and per-process rlimits. They deliberately
-//! fail closed when the kernel cannot provide the requested policy. IP-level egress filtering for
-//! DataSource plugins remains a deployment responsibility and must be explicitly acknowledged.
+//! Linux uses Landlock/seccomp. macOS uses Seatbelt for the DomainPlugin profile; the macOS
+//! DataSourcePlugin profile remains unavailable until its M2 egress policy is implemented.
 
+#[cfg(not(target_os = "macos"))]
 use PluginIpc::SandboxProfile;
+use std::path::{Path, PathBuf};
+#[cfg(not(target_os = "macos"))]
 use std::path::{ Path, PathBuf };
 
 #[derive(Debug)]
@@ -173,7 +174,13 @@ pub(crate) fn activate(
     Ok(SandboxReport { enforced: true, active_features, missing_features })
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+mod macos;
+
+#[cfg(target_os = "macos")]
+pub(crate) use macos::activate;
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn activate(
     profile: SandboxProfile,
     _plugin_path: &Path,

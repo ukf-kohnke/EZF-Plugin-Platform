@@ -10,16 +10,16 @@ The nested `Plugin-SDK` Git submodule is an independent Cargo workspace and owns
 
 | Item | Current source value |
 |---|---|
-| Platform workspace version | `1.0.3` |
+| Platform workspace version | `1.0.8` |
 | Rust edition | `2024` |
 | Cargo resolver | `2` |
 | Plugin ABI | ABI V2 (`InstantiateV2`, ABI version `2`) |
-| Logical plugin contract | SDK contract `9`; host also accepts legacy contract `8` without `description` |
+| Logical plugin contract | SDK contract `11`; host also accepts legacy contract `8` without `description` |
 | Host/worker IPC | Protocol `1.0` |
 | Default executor | `InProcess` |
-| Worker package / binary | `PluginWorker` `1.0.1` / `ezf-plugin-worker` |
+| Worker package / binary | `PluginWorker` `1.0.3` / `ezf-plugin-worker` |
 | Test-host package / binary | `PluginTestHost` / `ezf-plugin-test-host` |
-| Nested SDK workspace version | `1.0.2` |
+| Nested SDK workspace version | `1.0.5` |
 
 The platform package version, SDK package version, manifest contract version, and binary ABI version describe different compatibility boundaries. Do not increment or compare them as though they were one version.
 
@@ -29,12 +29,12 @@ The root `Cargo.toml` includes the following workspace members. `Plugin-SDK` is 
 
 | Crate | Package version | Responsibility |
 |---|---:|---|
-| `PluginHost` | `1.0.3` | Explicitly configured host instance, plugin catalog/registry, endpoint index, loading policy, lifecycle, health, DataSource selection, and executor selection. |
-| `PluginExecutionCore` | `1.0.3` | Shared native-library loading and ABI V2 calls, ABI layout checks, response-buffer ownership and freeing. |
-| `PluginIpc` | `1.0.3` | Versioned IPC messages, bounded frame encoding/decoding, request correlation and capability protocol types. It does not spawn processes or load plugins. |
-| `PluginWorker` | `1.0.1` | `ezf-plugin-worker` process that loads and invokes one plugin library and serves host-brokered capabilities. |
-| `PluginTestHost` | `1.0.3` | `ezf-plugin-test-host` CLI for inspecting, invoking and scenario-testing a plugin outside `BackendSrv`. |
-| `FilterContracts` | `1.0.3` | Shared, database-independent filtering, sorting, column and pagination data structures. |
+| `PluginHost` | `1.0.8` | Explicitly configured host instance, plugin catalog/registry, endpoint index, loading policy, lifecycle, health, DataSource selection, and executor selection. |
+| `PluginExecutionCore` | `1.0.8` | Shared native-library loading and ABI V2 calls, ABI layout checks, response-buffer ownership and freeing. |
+| `PluginIpc` | `1.0.8` | Versioned IPC messages, bounded frame encoding/decoding, request correlation and capability protocol types. It does not spawn processes or load plugins. |
+| `PluginWorker` | `1.0.3` | `ezf-plugin-worker` process that loads and invokes one plugin library and serves host-brokered capabilities. |
+| `PluginTestHost` | `1.0.8` | `ezf-plugin-test-host` CLI for inspecting, invoking and scenario-testing a plugin outside `BackendSrv`. |
+| `FilterContracts` | `1.0.8` | Shared, database-independent filtering, sorting, column and pagination data structures. |
 
 ### Component boundaries
 

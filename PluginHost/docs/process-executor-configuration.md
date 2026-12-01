@@ -14,6 +14,7 @@ let mut process = ProcessExecutorConfig::default();
 process.worker_binary = Some(PathBuf::from("/absolute/path/to/ezf-plugin-worker"));
 process.cancellation_grace = Duration::from_millis(500);
 process.shutdown_timeout = Duration::from_secs(2);
+process.max_capability_requests_per_call = 4_096;
 process.sandbox = SandboxConfig {
     default_profile: Some(SandboxProfile::DomainPlugin),
     ..SandboxConfig::default()
@@ -38,7 +39,9 @@ Each process owns an independent plugin instance and handles one top-level IPC o
 time. Effective plugin parallelism is bounded by
 `min(worker_threads, max_concurrent_calls, process_worker_count)`. Requests with the same non-empty
 `principal.session_id` stay on the same worker until `on_session_closed` succeeds; this preserves
-process-local session caches. Session-close callbacks are routed to the owning process. Stateless
+process-local session caches. If a worker exits, all affinity entries for that process are invalidated
+because its local cache is already lost; subsequent requests may be routed to a surviving process
+and must rebuild state through the plugin's normal cache-miss/reload path. Session-close callbacks are routed to the owning process. Stateless
 operations use least-in-flight worker selection. Unload and destroy are applied to every process
 in the pool.
 
@@ -68,6 +71,7 @@ pooling. Automatic worker restart/retry is not part of this implementation.
   und verbietet Loader-/Runtime-Steuerungsvariablen; für Domain-Plugins werden zusätzlich
   secret-/datenbankähnliche Variablennamen abgelehnt.
 - `cancellation_grace` und `shutdown_timeout`: Zeitfenster für Cancellation- und Shutdown-Eskalation.
+- `max_capability_requests_per_call`: Soft-Limit für Datenbank-/Host-Capability-Aufrufe je Top-Level-Operation (Standard `4096`, Wertebereich `1–16384`). Oberhalb des Soft-Limits erhält das Plugin `ResourceLimitExceeded`; der Worker bleibt für Folgeaufrufe aktiv. Erst das separate absolute Sicherheitslimit von `32768` Capability-Nachrichten pro Aufruf beendet einen Worker, der auch nach wiederholten Ablehnungen weiterflutet.
 - `PluginRuntimeConfig::process_worker_count`: Anzahl unabhängiger PluginWorker-Prozesse je Plugin;
   Standard ist `1`. Die effektive Parallelität ist durch `worker_threads`, `max_concurrent_calls`
   und diese Prozessanzahl begrenzt.
@@ -81,7 +85,8 @@ Die Anwendung darf weiterhin Umgebungsvariablen als Deployment-Konfiguration ver
 und validiert diese aber an ihrer Composition Root (im EZF-Backend beispielsweise
 `BackendSrv::plugin_host_config`) und übergibt danach `PluginRuntimeConfig` und
 `ProcessExecutorConfig` explizit an den Host. `EZF_PLUGIN_PROCESS_WORKERS` steuert die
-Prozessanzahl im Prozessmodus (1–16).
+Prozessanzahl im Prozessmodus (1–16). `EZF_PLUGIN_PROCESS_MAX_CAPABILITY_REQUESTS_PER_CALL`
+setzt das Capability-Soft-Limit je Plugin-Aufruf (Standard `4096`, Wertebereich `1–16384`).
 `PluginTestHost` besitzt eine eigene CLI-seitige Konfigurationsübersetzung und unterstützt
 `--process-workers <n>` (1–16). Änderungen an der Prozessumgebung nach Erzeugung einer Host-Instanz
 beeinflussen deren Konfiguration nicht.

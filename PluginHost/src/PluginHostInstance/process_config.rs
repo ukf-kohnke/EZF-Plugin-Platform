@@ -13,6 +13,8 @@ const MIN_CANCEL_GRACE: Duration = Duration::from_millis(10);
 const MAX_CANCEL_GRACE: Duration = Duration::from_secs(30);
 const MIN_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(100);
 const MAX_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(15);
+const DEFAULT_MAX_CAPABILITY_REQUESTS_PER_CALL: u32 = 4_096;
+const MAX_CONFIGURED_CAPABILITY_REQUESTS_PER_CALL: u32 = 16_384;
 
 /// Sandbox policy and filesystem/network permissions for process-backed plugins.
 #[derive(Debug, Clone, Default)]
@@ -58,6 +60,10 @@ pub struct ProcessExecutorConfig {
     pub sandbox: SandboxConfig,
     pub cancellation_grace: Duration,
     pub shutdown_timeout: Duration,
+    /// Maximum number of host capabilities a single top-level plugin operation may request.
+    /// Requests beyond this soft limit are rejected with `ResourceLimitExceeded`; the worker is
+    /// kept alive so one oversized operation does not take down its process or the whole pool.
+    pub max_capability_requests_per_call: u32,
     pub worker_environment: WorkerEnvironment,
 }
 
@@ -68,6 +74,7 @@ impl Default for ProcessExecutorConfig {
             sandbox: SandboxConfig::default(),
             cancellation_grace: DEFAULT_CANCEL_GRACE,
             shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
+            max_capability_requests_per_call: DEFAULT_MAX_CAPABILITY_REQUESTS_PER_CALL,
             worker_environment: WorkerEnvironment::default(),
         }
     }
@@ -98,6 +105,13 @@ impl ProcessExecutorConfig {
                     MAX_SHUTDOWN_TIMEOUT
                 )
             );
+        }
+        if self.max_capability_requests_per_call == 0 ||
+            self.max_capability_requests_per_call > MAX_CONFIGURED_CAPABILITY_REQUESTS_PER_CALL
+        {
+            return Err(format!(
+                "max_capability_requests_per_call must be between 1 and {MAX_CONFIGURED_CAPABILITY_REQUESTS_PER_CALL}"
+            ));
         }
         if let Some(worker) = self.worker_binary.as_ref() {
             if !worker.is_absolute() {
@@ -136,7 +150,20 @@ mod tests {
 
     #[test]
     fn default_process_configuration_is_valid() {
-        assert!(ProcessExecutorConfig::default().validate().is_ok());
+        let config = ProcessExecutorConfig::default();
+        assert!(config.validate().is_ok());
+        assert_eq!(config.max_capability_requests_per_call, 4_096);
+    }
+
+    #[test]
+    fn capability_request_budget_is_bounded() {
+        let mut config = ProcessExecutorConfig::default();
+        config.max_capability_requests_per_call = 0;
+        assert!(config.validate().is_err());
+        config.max_capability_requests_per_call = 16_385;
+        assert!(config.validate().is_err());
+        config.max_capability_requests_per_call = 8_192;
+        assert!(config.validate().is_ok());
     }
 
     #[test]

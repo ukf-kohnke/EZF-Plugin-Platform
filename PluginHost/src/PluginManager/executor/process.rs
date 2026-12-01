@@ -78,8 +78,31 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const RECEIVE_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const WORKER_BINARY_NAME: &str = "ezf-plugin-worker";
 const MAX_DATABASE_CAPABILITY_BYTES: usize = 1024 * 1024;
-const MAX_CAPABILITY_REQUESTS_PER_CALL: u32 = 32;
+/// Absolute safety ceiling for a single call, even when the configurable soft budget is raised.
+/// The soft budget returns ResourceLimitExceeded to the plugin; this hard ceiling is reserved for
+/// workers that continue flooding the capability channel after repeated rejections.
+const HARD_MAX_CAPABILITY_REQUESTS_PER_CALL: u32 = 32_768;
 const MAX_LOG_MESSAGES_PER_CALL: u32 = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CapabilityBudgetDecision {
+    Dispatch,
+    Reject,
+    Terminate,
+}
+
+fn capability_budget_decision(
+    request_count: u32,
+    configured_soft_limit: u32
+) -> CapabilityBudgetDecision {
+    if request_count >= HARD_MAX_CAPABILITY_REQUESTS_PER_CALL {
+        CapabilityBudgetDecision::Terminate
+    } else if request_count > configured_soft_limit {
+        CapabilityBudgetDecision::Reject
+    } else {
+        CapabilityBudgetDecision::Dispatch
+    }
+}
 const MAX_LOG_MESSAGE_BYTES: usize = 16 * 1024;
 
 static SOCKET_DIRECTORY_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -408,6 +431,7 @@ struct ProcessWorkerExecutor {
     limits: FrameLimits,
     cancellation_grace: Duration,
     shutdown_timeout: Duration,
+    max_capability_requests_per_call: u32,
     destroyed: AtomicBool,
     plugin_name: String,
     plugin_kind: PluginKind,
@@ -553,6 +577,7 @@ impl ProcessWorkerExecutor {
 
         let cancellation_grace = process_config.cancellation_grace;
         let shutdown_timeout = process_config.shutdown_timeout;
+        let max_capability_requests_per_call = process_config.max_capability_requests_per_call;
         let sandbox_status_frame = startup_round_trip(
             &mut stream,
             MessageType::Initialize,
@@ -724,6 +749,7 @@ impl ProcessWorkerExecutor {
             limits,
             cancellation_grace,
             shutdown_timeout,
+            max_capability_requests_per_call,
             destroyed: AtomicBool::new(false),
             plugin_name,
             plugin_kind,
@@ -783,6 +809,7 @@ impl ProcessWorkerExecutor {
         let cancellation = context.cancellation_token();
         let mut cancellation_started: Option<Instant> = None;
         let mut capability_requests = 0u32;
+        let mut capability_limit_warned = false;
         let mut log_messages = 0u32;
         let mut log_limit_warned = false;
         loop {
@@ -857,26 +884,52 @@ impl ProcessWorkerExecutor {
                     }
                     if response.message_type == MessageType::CapabilityRequest {
                         capability_requests = capability_requests.saturating_add(1);
-                        if capability_requests > MAX_CAPABILITY_REQUESTS_PER_CALL {
-                            self.force_stop("worker exceeded per-call capability request limit");
-                            return Err(
-                                format!(
-                                    "plugin {} exceeded the per-call capability request limit ({MAX_CAPABILITY_REQUESTS_PER_CALL})",
+                        match capability_budget_decision(
+                            capability_requests,
+                            self.max_capability_requests_per_call
+                        ) {
+                            CapabilityBudgetDecision::Terminate => {
+                                self.force_stop(
+                                    "worker exceeded absolute per-call capability request safety ceiling"
+                                );
+                                return Err(format!(
+                                    "plugin {} exceeded the absolute per-call capability request safety ceiling ({HARD_MAX_CAPABILITY_REQUESTS_PER_CALL})",
                                     self.plugin_name
-                                )
-                            );
-                        }
-                        if
-                            let Err(message) = self.dispatch_capability_request(
-                                response,
-                                request_id,
-                                context.operation_id(),
-                                operation,
-                                context
-                            )
-                        {
-                            self.force_stop("invalid or unserviceable capability request");
-                            return Err(message);
+                                ));
+                            }
+                            CapabilityBudgetDecision::Reject => {
+                                if !capability_limit_warned {
+                                    capability_limit_warned = true;
+                                    log::warn!(
+                                        "plugin={} exceeded configured per-call capability request budget ({}); rejecting further capability requests without terminating the worker",
+                                        self.plugin_name,
+                                        self.max_capability_requests_per_call
+                                    );
+                                }
+                                if let Err(message) = self.reject_capability_request(
+                                    response,
+                                    request_id,
+                                    context.operation_id(),
+                                    operation,
+                                    context,
+                                    "per-call capability request budget exceeded"
+                                ) {
+                                    self.force_stop("could not reject over-budget capability request");
+                                    return Err(message);
+                                }
+                            }
+                            CapabilityBudgetDecision::Dispatch => {
+                                if let Err(message) = self.dispatch_capability_request(
+                                    response,
+                                    request_id,
+                                    context.operation_id(),
+                                    operation,
+                                    context
+                                ) {
+                                    self.force_stop("invalid or unserviceable capability request");
+                                    return Err(message);
+                                }
+                            }
                         }
                         continue;
                     }
@@ -1009,6 +1062,49 @@ impl ProcessWorkerExecutor {
         }
     }
 
+    /// Decodes and validates the worker's capability envelope before either dispatching or
+    /// rejecting it. The same correlation checks apply after the soft budget has been exceeded.
+    fn decode_capability_job(
+        &self,
+        request: IpcFrame,
+        invocation_request_id: u64,
+        operation_id: u64,
+        invocation_operation: InvokeOperation,
+        context: &PluginCallContext
+    ) -> Result<CapabilityJob, String> {
+        if
+            request.request_id == 0 ||
+            request.request_id == invocation_request_id ||
+            request.correlation_id != Some(invocation_request_id)
+        {
+            return Err(format!(
+                "worker capability correlation violation: expected parent request_id {}, got request_id={} correlation_id={:?}",
+                invocation_request_id,
+                request.request_id,
+                request.correlation_id
+            ));
+        }
+        let control: CapabilityRequestControl = request.decode_control().map_err(|error| {
+            format!("worker sent malformed CapabilityRequest control: {error}")
+        })?;
+        if control.operation_id != operation_id {
+            return Err(format!(
+                "worker capability operation mismatch: expected operation_id {operation_id}, got {}",
+                control.operation_id
+            ));
+        }
+
+        Ok(CapabilityJob {
+            request_id: request.request_id,
+            parent_request_id: invocation_request_id,
+            operation_id,
+            invocation_operation,
+            capability: control.capability,
+            payload: request.payload,
+            context: context.clone(),
+        })
+    }
+
     /// Validates and enqueues worker-originated capabilities. Database work runs on a bounded,
     /// persistent dispatcher thread so the invocation loop can continue handling Cancel/Log and
     /// the IPC reader never waits for database execution.
@@ -1020,43 +1116,13 @@ impl ProcessWorkerExecutor {
         invocation_operation: InvokeOperation,
         context: &PluginCallContext
     ) -> Result<(), String> {
-        if
-            request.request_id == 0 ||
-            request.request_id == invocation_request_id ||
-            request.correlation_id != Some(invocation_request_id)
-        {
-            return Err(
-                format!(
-                    "worker capability correlation violation: expected parent request_id {}, got request_id={} correlation_id={:?}",
-                    invocation_request_id,
-                    request.request_id,
-                    request.correlation_id
-                )
-            );
-        }
-        let control: CapabilityRequestControl = request
-            .decode_control()
-            .map_err(|error| {
-                format!("worker sent malformed CapabilityRequest control: {error}")
-            })?;
-        if control.operation_id != operation_id {
-            return Err(
-                format!(
-                    "worker capability operation mismatch: expected operation_id {operation_id}, got {}",
-                    control.operation_id
-                )
-            );
-        }
-
-        let job = CapabilityJob {
-            request_id: request.request_id,
-            parent_request_id: invocation_request_id,
+        let job = self.decode_capability_job(
+            request,
+            invocation_request_id,
             operation_id,
             invocation_operation,
-            capability: control.capability,
-            payload: request.payload,
-            context: context.clone(),
-        };
+            context
+        )?;
         match self.capability_sender.try_send(job) {
             Ok(()) => Ok(()),
             Err(mpsc::TrySendError::Full(job)) => {
@@ -1088,6 +1154,39 @@ impl ProcessWorkerExecutor {
                 )
             }
         }
+    }
+
+    /// Returns a bounded resource-limit failure to the plugin without killing its process.
+    /// A well-behaved plugin propagates this database error and completes the current invocation;
+    /// the executor remains available for subsequent requests.
+    fn reject_capability_request(
+        &self,
+        request: IpcFrame,
+        invocation_request_id: u64,
+        operation_id: u64,
+        invocation_operation: InvokeOperation,
+        context: &PluginCallContext,
+        reason: &str
+    ) -> Result<(), String> {
+        let job = self.decode_capability_job(
+            request,
+            invocation_request_id,
+            operation_id,
+            invocation_operation,
+            context
+        )?;
+        send_capability_result(
+            &self.writer,
+            job.request_id,
+            job.parent_request_id,
+            CapabilityResultControl {
+                success: false,
+                error_code: Some(IpcErrorCode::ResourceLimitExceeded),
+                error_message: Some(reason.to_owned()),
+            },
+            Vec::new(),
+            self.limits
+        )
     }
 
     fn invoke_payload(
@@ -1469,8 +1568,21 @@ struct ProcessPoolSchedulingState {
     in_flight: Vec<usize>,
     next_worker: usize,
     /// Session affinity is required for plugins with process-local session caches. A session is
-    /// assigned once and remains on that process until its on_session_closed callback succeeds.
+    /// assigned to one process until its on_session_closed callback succeeds or that process exits.
+    /// When a process exits, all its assignments are invalidated because its local cache is gone.
     session_workers: HashMap<String, usize>,
+}
+
+/// Removes all process-local session assignments when their owning worker has exited. The cache
+/// that justified the affinity no longer exists, so those sessions may be routed to a live worker
+/// and rebuild their state through the plugin's normal cache-miss/reload behavior.
+fn invalidate_worker_sessions(
+    scheduler: &mut ProcessPoolSchedulingState,
+    worker_index: usize
+) -> usize {
+    let before = scheduler.session_workers.len();
+    scheduler.session_workers.retain(|_, assigned_worker| *assigned_worker != worker_index);
+    before.saturating_sub(scheduler.session_workers.len())
 }
 
 struct ProcessWorkerLease<'a> {
@@ -1584,17 +1696,28 @@ impl ProcessExecutor {
 
         if let Some(session_id) = session_id.filter(|value| !value.trim().is_empty()) {
             if let Some(worker_index) = scheduler.session_workers.get(session_id).copied() {
-                self.workers[worker_index].validate().map_err(|error| {
-                    format!(
-                        "session-affine plugin worker {} for session is unavailable: {error}",
-                        worker_index
-                    )
-                })?;
-                scheduler.in_flight[worker_index] += 1;
-                return Ok((
-                    worker_index,
-                    ProcessWorkerLease { scheduler: &self.scheduler, worker_index },
-                ));
+                match self.workers[worker_index].validate() {
+                    Ok(()) => {
+                        scheduler.in_flight[worker_index] += 1;
+                        return Ok((
+                            worker_index,
+                            ProcessWorkerLease { scheduler: &self.scheduler, worker_index },
+                        ));
+                    }
+                    Err(error) => {
+                        // A dead process has lost every process-local session cache it owned.
+                        // Remove all its sticky assignments and let this request select a live
+                        // sibling. Stateful plugins may report a cache miss and rebuild on demand.
+                        let invalidated = invalidate_worker_sessions(&mut scheduler, worker_index);
+                        log::warn!(
+                            "plugin={} invalidated {} session-affinity assignments after worker {} became unavailable: {}",
+                            self.workers[worker_index].plugin_name,
+                            invalidated,
+                            worker_index,
+                            error
+                        );
+                    }
+                }
             }
         }
 
@@ -1602,6 +1725,7 @@ impl ProcessExecutor {
         let start = scheduler.next_worker % worker_count;
         let mut best: Option<(usize, usize)> = None;
         let mut failures = Vec::new();
+        let mut unavailable_workers = Vec::new();
         for offset in 0..worker_count {
             let index = (start + offset) % worker_count;
             match self.workers[index].validate() {
@@ -1611,7 +1735,21 @@ impl ProcessExecutor {
                         best = Some((index, active));
                     }
                 }
-                Err(error) => failures.push(format!("worker {index}: {error}")),
+                Err(error) => {
+                    failures.push(format!("worker {index}: {error}"));
+                    unavailable_workers.push(index);
+                }
+            }
+        }
+        for worker_index in unavailable_workers {
+            let invalidated = invalidate_worker_sessions(&mut scheduler, worker_index);
+            if invalidated > 0 {
+                log::warn!(
+                    "plugin={} removed {} stale session-affinity assignments for unavailable worker {}",
+                    self.workers[worker_index].plugin_name,
+                    invalidated,
+                    worker_index
+                );
             }
         }
 
@@ -1641,9 +1779,20 @@ impl ProcessExecutor {
         let Some(worker_index) = scheduler.session_workers.get(session_id).copied() else {
             return Ok(None);
         };
-        self.workers[worker_index].validate().map_err(|error| {
-            format!("session-affine plugin worker {worker_index} is unavailable: {error}")
-        })?;
+        if let Err(error) = self.workers[worker_index].validate() {
+            let invalidated = invalidate_worker_sessions(&mut scheduler, worker_index);
+            log::warn!(
+                "plugin={} dropped {} session-affinity assignments for unavailable worker {} during session close: {}",
+                self.workers[worker_index].plugin_name,
+                invalidated,
+                worker_index,
+                error
+            );
+            // Its process-local cache is already gone, so there is no live instance on which a
+            // session-close callback can run. Treat this as already cleared rather than failing
+            // every later logout for the dead worker.
+            return Ok(None);
+        }
         scheduler.in_flight[worker_index] += 1;
         Ok(Some((
             worker_index,
@@ -2867,6 +3016,58 @@ mod supervisor_tests {
         drop(second);
         assert_eq!(supervisor.active_calls.load(Ordering::Acquire), 0);
         let _ = supervisor.terminate_and_reap(Some("supervisor unit test cleanup"));
+    }
+}
+
+#[cfg(test)]
+mod capability_budget_tests {
+    use super::{ capability_budget_decision, CapabilityBudgetDecision, HARD_MAX_CAPABILITY_REQUESTS_PER_CALL };
+
+    #[test]
+    fn normal_database_capability_volume_is_dispatched() {
+        assert_eq!(capability_budget_decision(32, 4_096), CapabilityBudgetDecision::Dispatch);
+        assert_eq!(capability_budget_decision(4_096, 4_096), CapabilityBudgetDecision::Dispatch);
+    }
+
+    #[test]
+    fn soft_budget_rejects_the_call_without_terminating_the_worker() {
+        assert_eq!(capability_budget_decision(4_097, 4_096), CapabilityBudgetDecision::Reject);
+        assert_eq!(capability_budget_decision(33, 32), CapabilityBudgetDecision::Reject);
+    }
+
+    #[test]
+    fn only_the_absolute_safety_ceiling_terminates_a_worker() {
+        assert_eq!(
+            capability_budget_decision(HARD_MAX_CAPABILITY_REQUESTS_PER_CALL, 4_096),
+            CapabilityBudgetDecision::Terminate
+        );
+    }
+}
+
+#[cfg(test)]
+mod process_pool_scheduler_tests {
+    use super::{ invalidate_worker_sessions, ProcessPoolSchedulingState };
+    use std::collections::HashMap;
+
+    #[test]
+    fn invalidating_worker_removes_all_of_its_session_affinities_only() {
+        let mut scheduler = ProcessPoolSchedulingState {
+            in_flight: vec![0, 0, 0],
+            next_worker: 0,
+            session_workers: HashMap::from([
+                ("session-a".to_owned(), 0),
+                ("session-b".to_owned(), 1),
+                ("session-c".to_owned(), 0),
+                ("session-d".to_owned(), 2),
+            ]),
+        };
+
+        assert_eq!(invalidate_worker_sessions(&mut scheduler, 0), 2);
+        assert_eq!(scheduler.session_workers.len(), 2);
+        assert_eq!(scheduler.session_workers.get("session-b"), Some(&1));
+        assert_eq!(scheduler.session_workers.get("session-d"), Some(&2));
+        assert!(!scheduler.session_workers.contains_key("session-a"));
+        assert!(!scheduler.session_workers.contains_key("session-c"));
     }
 }
 

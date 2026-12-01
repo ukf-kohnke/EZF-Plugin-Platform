@@ -293,6 +293,7 @@ struct CliOptions {
     timeout_ms: Option<u64>,
     unload_timeout_ms: Option<u64>,
     lifecycle_timeout_ms: Option<u64>,
+    process_workers: Option<usize>,
 }
 
 fn parse_options(mut args: impl Iterator<Item = String>) -> AppResult<CliOptions> {
@@ -325,6 +326,11 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> AppResult<CliOptions
                     parse_positive_u64("--lifecycle-timeout-ms", args.next())?
                 );
             }
+            "--process-workers" => {
+                options.process_workers = Some(
+                    parse_positive_usize("--process-workers", args.next(), 16)?
+                );
+            }
             "--format" => {
                 let format = args.next().ok_or_else(|| cli_error("--format requires json"))?;
                 if !format.eq_ignore_ascii_case("json") {
@@ -349,6 +355,23 @@ fn set_path(slot: &mut Option<PathBuf>, flag: &str, value: Option<String>) -> Ap
     }
     *slot = Some(PathBuf::from(value.ok_or_else(|| cli_error(format!("{flag} requires a path")))?));
     Ok(())
+}
+
+fn parse_positive_usize(
+    flag: &str,
+    value: Option<String>,
+    maximum: usize
+) -> AppResult<usize> {
+    let value = value.ok_or_else(|| cli_error(format!("{flag} requires a positive integer")))?;
+    let parsed = value
+        .parse::<usize>()
+        .map_err(|_| cli_error(format!("{flag} requires a positive integer")))?;
+    if parsed == 0 || parsed > maximum {
+        return Err(
+            Box::new(cli_error(format!("{flag} must be between 1 and {maximum}")))
+        );
+    }
+    Ok(parsed)
 }
 
 fn parse_positive_u64(flag: &str, value: Option<String>) -> AppResult<u64> {
@@ -513,6 +536,9 @@ fn runtime_config(timeouts: &PluginTimeouts, options: &CliOptions) -> PluginRunt
             .or(timeouts.lifecycle_ms)
             .unwrap_or(runtime.lifecycle_timeout.as_millis() as u64)
     );
+    if let Some(process_workers) = options.process_workers {
+        runtime.process_worker_count = process_workers;
+    }
     runtime
 }
 
@@ -675,6 +701,9 @@ fn health_json(host: &PluginHostInstance, name: &str) -> Value {
             "state": format!("{:?}", health.state),
             "executor": health.executor.as_str(),
             "worker_pid": health.worker_pid,
+            "worker_pids": health.worker_pids,
+            "worker_process_count": health.worker_process_count,
+            "live_worker_process_count": health.live_worker_process_count,
             "worker_threads": health.worker_threads,
             "max_concurrent_calls": health.max_concurrent_calls,
             "max_parallel_plugin_calls": health.max_parallel_plugin_calls,
@@ -1829,6 +1858,7 @@ OPTIONS:
   --timeout-ms <n>               Override plugin call timeout (1..600000 ms)
   --unload-timeout-ms <n>        Override runtime quiescing timeout
   --lifecycle-timeout-ms <n>     Override on_unload/destroy callback timeout
+  --process-workers <n>          Number of PluginWorker processes in process mode (1..16)
   --output, -o <file>             Also write the machine-readable JSON output to a file
   --format json                   JSON is the only supported output format
 
@@ -2038,5 +2068,24 @@ mod tests {
             &options
         );
         assert_eq!(config.call_timeout, Duration::from_millis(125));
+    }
+
+    #[test]
+    fn process_worker_count_cli_override_is_bounded_and_applied() {
+        let options = parse_options(
+            ["--executor", "process", "--process-workers", "4"].into_iter().map(str::to_owned)
+        ).expect("valid process worker count must parse");
+        assert_eq!(options.process_workers, Some(4));
+        let runtime = runtime_config(&PluginTimeouts::default(), &options);
+        assert_eq!(runtime.process_worker_count, 4);
+
+        let invalid = parse_options(
+            ["--process-workers", "17"].into_iter().map(str::to_owned)
+        );
+        assert!(invalid.is_err(), "process worker count above 16 must be rejected");
+        let zero = parse_options(
+            ["--process-workers", "0"].into_iter().map(str::to_owned)
+        );
+        assert!(zero.is_err(), "zero process workers must be rejected");
     }
 }

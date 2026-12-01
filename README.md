@@ -10,7 +10,7 @@ The nested `Plugin-SDK` Git submodule is an independent Cargo workspace and owns
 
 | Item | Current source value |
 |---|---|
-| Platform workspace version | `1.0.8` |
+| Platform workspace version | `1.0.9` |
 | Rust edition | `2024` |
 | Cargo resolver | `2` |
 | Plugin ABI | ABI V2 (`InstantiateV2`, ABI version `2`) |

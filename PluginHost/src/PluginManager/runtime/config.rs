@@ -9,6 +9,10 @@ pub(super) const DEFAULT_PLUGIN_LIFECYCLE_TIMEOUT_MS: u64 = 10_000;
 pub(super) const DEFAULT_PLUGIN_WORKER_THREADS: usize = 16;
 pub(super) const DEFAULT_PLUGIN_MAX_CONCURRENT_CALLS: usize = 32;
 pub(super) const DEFAULT_PLUGIN_QUEUE_CAPACITY: usize = 24;
+/// Keep process mode single-instance by default: plugin-local state is isolated per process.
+/// Deployments can opt into additional instances after the plugin's state/session semantics have
+/// been reviewed for process-local replication.
+pub(super) const DEFAULT_PLUGIN_PROCESS_WORKER_COUNT: usize = 1;
 
 /// Runtime behavior limits for one plugin.
 ///
@@ -26,11 +30,16 @@ pub struct PluginRuntimeConfig {
     /// returns and the runtime stays registered until that result is observed.
     pub lifecycle_timeout: Duration,
     /// Number of persistent host-side runtime threads available to dispatch this plugin's calls.
-    /// For `ProcessExecutor`, these threads do not increase child-process parallelism: its current
-    /// single-flight IPC protocol executes one top-level plugin operation at a time.
+    /// In process mode, actual plugin parallelism is additionally bounded by
+    /// `process_worker_count` because each child process executes one top-level call at a time.
     pub worker_threads: usize,
-    /// Maximum admitted calls across execution, queueing, and (in process mode) the single-flight
-    /// IPC gate. This is an admission bound, not necessarily the number of parallel plugin calls.
+    /// Number of independent PluginWorker processes created for this plugin in process mode.
+    /// Each process owns an independent plugin instance. Requests with the same non-empty
+    /// session_id are routed to the same process until that session is closed. Ignored by the
+    /// in-process executor.
+    pub process_worker_count: usize,
+    /// Maximum admitted calls across execution, queueing, and (in process mode) process-worker
+    /// dispatch. This is an admission bound, not necessarily the number of parallel plugin calls.
     pub max_concurrent_calls: usize,
     /// Maximum number of jobs waiting for a worker. A full queue rejects new work with overload.
     pub queue_capacity: usize,
@@ -43,6 +52,7 @@ impl Default for PluginRuntimeConfig {
             unload_timeout: Duration::from_millis(DEFAULT_PLUGIN_UNLOAD_TIMEOUT_MS),
             lifecycle_timeout: Duration::from_millis(DEFAULT_PLUGIN_LIFECYCLE_TIMEOUT_MS),
             worker_threads: DEFAULT_PLUGIN_WORKER_THREADS,
+            process_worker_count: DEFAULT_PLUGIN_PROCESS_WORKER_COUNT,
             max_concurrent_calls: DEFAULT_PLUGIN_MAX_CONCURRENT_CALLS,
             queue_capacity: DEFAULT_PLUGIN_QUEUE_CAPACITY,
         }

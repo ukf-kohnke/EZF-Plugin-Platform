@@ -224,6 +224,7 @@ fn p2_long_running_plugin_stress() {
         unload_timeout: Duration::from_secs(5),
         lifecycle_timeout: Duration::from_secs(5),
         worker_threads: workers.min(8).max(1),
+        process_worker_count: 1,
         max_concurrent_calls: workers.max(1),
         queue_capacity: workers.max(1),
     };
@@ -384,6 +385,7 @@ fn p2_multi_plugin_load_and_call_stress() {
         unload_timeout: Duration::from_secs(5),
         lifecycle_timeout: Duration::from_secs(5),
         worker_threads: workers_per_plugin.min(8).max(1),
+        process_worker_count: 1,
         max_concurrent_calls: workers_per_plugin.max(1),
         queue_capacity: workers_per_plugin.max(1),
     };

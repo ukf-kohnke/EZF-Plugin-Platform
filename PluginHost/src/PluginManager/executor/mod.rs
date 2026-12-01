@@ -44,6 +44,24 @@ pub(super) trait PluginExecutor: Send + Sync {
         None
     }
 
+    /// Number of worker processes configured/owned by this executor. In-process executors return
+    /// zero because they do not own child processes.
+    fn worker_process_count(&self) -> usize {
+        0
+    }
+
+    /// Number of child processes currently alive and owned by this executor.
+    #[allow(dead_code)]
+    fn live_worker_process_count(&self) -> usize {
+        usize::from(self.worker_pid().is_some())
+    }
+
+    /// Process IDs of currently live child workers. The singular `worker_pid` remains available
+    /// for compatibility and returns the first live PID in process mode.
+    fn worker_pids(&self) -> Vec<u32> {
+        self.worker_pid().into_iter().collect()
+    }
+
     /// Validates a newly constructed executor before runtime workers are created.
     fn validate(&self) -> Result<(), String>;
 

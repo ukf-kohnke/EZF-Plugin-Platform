@@ -430,6 +430,7 @@ fn plugin_calls_reuse_a_bounded_persistent_worker_pool() {
         unload_timeout: std::time::Duration::from_secs(2),
         lifecycle_timeout: std::time::Duration::from_secs(2),
         worker_threads: 2,
+        process_worker_count: 1,
         max_concurrent_calls: 2,
         queue_capacity: 2,
     };
@@ -474,6 +475,7 @@ fn plugin_name_and_manifest_use_the_bounded_timeout_execution_path() {
             unload_timeout: std::time::Duration::from_secs(1),
             lifecycle_timeout: std::time::Duration::from_secs(1),
             worker_threads: 1,
+            process_worker_count: 1,
             max_concurrent_calls: 1,
             queue_capacity: 1,
         };
@@ -564,6 +566,7 @@ fn concurrent_abi_calls_keep_context_alive_until_unload_drains_every_call() {
         unload_timeout: std::time::Duration::from_secs(3),
         lifecycle_timeout: std::time::Duration::from_secs(2),
         worker_threads: 2,
+        process_worker_count: 1,
         max_concurrent_calls: 2,
         queue_capacity: 2,
     };
@@ -644,6 +647,7 @@ fn timed_plugin_calls_return_without_detaching_the_running_library() {
         unload_timeout: std::time::Duration::from_secs(2),
         lifecycle_timeout: std::time::Duration::from_secs(2),
         worker_threads: 2,
+        process_worker_count: 1,
         max_concurrent_calls: 2,
         queue_capacity: 2,
     };
@@ -714,6 +718,7 @@ fn unload_timeout_keeps_the_plugin_registered_until_quiescing_succeeds() {
         unload_timeout: std::time::Duration::from_millis(25),
         lifecycle_timeout: std::time::Duration::from_millis(25),
         worker_threads: 2,
+        process_worker_count: 1,
         max_concurrent_calls: 2,
         queue_capacity: 2,
     };
@@ -881,6 +886,7 @@ fn p1_readiness_state_matrix_covers_ready_stopping_failed_and_empty() {
         unload_timeout: std::time::Duration::from_secs(2),
         lifecycle_timeout: std::time::Duration::from_secs(2),
         worker_threads: 2,
+        process_worker_count: 1,
         max_concurrent_calls: 2,
         queue_capacity: 2,
     };
@@ -1006,6 +1012,7 @@ fn p1_timeout_recovers_to_ready_without_detaching_the_plugin() {
         unload_timeout: std::time::Duration::from_secs(2),
         lifecycle_timeout: std::time::Duration::from_secs(2),
         worker_threads: 2,
+        process_worker_count: 1,
         max_concurrent_calls: 2,
         queue_capacity: 2,
     };
@@ -1255,6 +1262,7 @@ fn on_unload_timeout_keeps_the_plugin_registered_until_callback_finishes() {
         unload_timeout: std::time::Duration::from_secs(2),
         lifecycle_timeout: std::time::Duration::from_millis(25),
         worker_threads: 2,
+        process_worker_count: 1,
         max_concurrent_calls: 2,
         queue_capacity: 2,
     };
@@ -1313,6 +1321,7 @@ fn destroy_timeout_keeps_the_plugin_registered_until_callback_finishes() {
         unload_timeout: std::time::Duration::from_secs(2),
         lifecycle_timeout: std::time::Duration::from_millis(25),
         worker_threads: 2,
+        process_worker_count: 1,
         max_concurrent_calls: 2,
         queue_capacity: 2,
     };
@@ -1708,6 +1717,7 @@ fn plugin_concurrency_limit_rejects_excess_calls_and_reports_overload() {
         unload_timeout: std::time::Duration::from_secs(2),
         lifecycle_timeout: std::time::Duration::from_secs(2),
         worker_threads: 1,
+        process_worker_count: 1,
         max_concurrent_calls: 1,
         queue_capacity: 1,
     };
@@ -1762,6 +1772,7 @@ fn full_worker_queue_rejects_excess_calls_as_overload() {
         unload_timeout: std::time::Duration::from_secs(3),
         lifecycle_timeout: std::time::Duration::from_secs(3),
         worker_threads: 1,
+        process_worker_count: 1,
         max_concurrent_calls: 3,
         queue_capacity: 1,
     };
@@ -1845,6 +1856,7 @@ fn completed_plugin_call_releases_its_concurrency_slot_before_result_is_observed
         unload_timeout: std::time::Duration::from_secs(2),
         lifecycle_timeout: std::time::Duration::from_secs(2),
         worker_threads: 1,
+        process_worker_count: 1,
         max_concurrent_calls: 1,
         queue_capacity: 1,
     };
@@ -1882,6 +1894,7 @@ fn concurrent_load_and_unload_for_the_same_library_are_serialized_and_reload_rem
         unload_timeout: std::time::Duration::from_secs(5),
         lifecycle_timeout: std::time::Duration::from_secs(2),
         worker_threads: 2,
+        process_worker_count: 1,
         max_concurrent_calls: 2,
         queue_capacity: 2,
     };

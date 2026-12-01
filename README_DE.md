@@ -10,7 +10,7 @@ Das verschachtelte Git-Submodul `Plugin-SDK` ist ein eigenständiger Cargo-Works
 
 | Merkmal | Aktueller Quellstand |
 |---|---|
-| Platform-Workspace-Version | `1.0.8` |
+| Platform-Workspace-Version | `1.0.9` |
 | Rust-Edition | `2024` |
 | Cargo-Resolver | `2` |
 | Plugin-ABI | ABI V2 (`InstantiateV2`, ABI-Version `2`) |

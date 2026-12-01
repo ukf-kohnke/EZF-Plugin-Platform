@@ -4,7 +4,12 @@
 //! This test is intentionally unconfined and must never be used as a sandbox acceptance test.
 
 use DatabaseContracts::{ DatabaseError, DatabaseErrorKind, DatabaseRequest, DatabaseResponse };
-use PluginContracts::ApiContract::{ PluginEndpointRequest, PluginHttpMethod, PluginPrincipal };
+use PluginContracts::ApiContract::{
+    PluginEndpointRequest,
+    PluginHttpMethod,
+    PluginPrincipal,
+    PluginSessionContext,
+};
 use PluginContracts::PluginAbi::{
     AbiBuffer,
     AbiSlice,
@@ -25,7 +30,7 @@ use PluginHost::PluginHostInstance::{
 use std::fs;
 use std::path::{ Path, PathBuf };
 use std::process::Command;
-use std::sync::{ atomic::{ AtomicUsize, Ordering }, Arc, Mutex };
+use std::sync::{ atomic::{ AtomicUsize, Ordering }, Arc, Barrier, Mutex };
 use std::time::Duration;
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -145,7 +150,7 @@ fn ping_request() -> PluginEndpointRequest {
     }
 }
 
-fn slow_request() -> PluginEndpointRequest {
+fn slow_request(session_id: &str) -> PluginEndpointRequest {
     PluginEndpointRequest {
         request_id: None,
         endpoint_id: "slow".to_owned(),
@@ -161,7 +166,7 @@ fn slow_request() -> PluginEndpointRequest {
             given_name: "Process".to_owned(),
             family_name: "Integration".to_owned(),
             groups: Vec::new(),
-            session_id: "process-integration-session".to_owned(),
+            session_id: session_id.to_owned(),
         },
     }
 }
@@ -179,6 +184,7 @@ fn explicit_host_uses_process_executor_for_all_runtime_calls_and_unloads_worker(
 
     let mut config = PluginRuntimeConfig::default();
     config.worker_threads = 4;
+    config.process_worker_count = 2;
     config.max_concurrent_calls = 4;
     config.queue_capacity = 4;
     let id = host
@@ -190,28 +196,33 @@ fn explicit_host_uses_process_executor_for_all_runtime_calls_and_unloads_worker(
         .expect("loaded process plugin must have a health snapshot");
     assert_eq!(diagnostics.executor, PluginExecutorKind::Process);
     assert_eq!(diagnostics.worker_threads, 4);
+    assert_eq!(diagnostics.worker_process_count, 2);
+    assert_eq!(diagnostics.live_worker_process_count, 2);
+    assert_eq!(diagnostics.worker_pids.len(), 2);
     assert_eq!(diagnostics.max_concurrent_calls, 4);
     assert_eq!(
         diagnostics.max_parallel_plugin_calls,
-        1,
-        "one process-backed worker must report single-flight plugin parallelism even when the host runtime has multiple worker threads"
+        2,
+        "process parallelism must be bounded by the configured two child workers"
     );
     let worker_pid = diagnostics.worker_pid.expect("live process executor must report worker PID");
     assert!(worker_pid > 0, "worker PID must be a valid non-zero process id");
 
     let backend_process_group = unsafe { libc::getpgrp() };
-    let worker_process_group = unsafe { libc::getpgid(worker_pid as libc::pid_t) };
-    assert!(worker_process_group >= 0, "worker process group must be queryable");
-    assert_ne!(
-        worker_process_group,
-        backend_process_group,
-        "plugin workers must not share the backend foreground process group; otherwise terminal SIGINT also kills workers before graceful IPC shutdown"
-    );
-    assert_eq!(
-        worker_process_group,
-        worker_pid as libc::pid_t,
-        "process_group(0) must make each worker the leader of its dedicated process group"
-    );
+    for pid in &diagnostics.worker_pids {
+        let worker_process_group = unsafe { libc::getpgid(*pid as libc::pid_t) };
+        assert!(worker_process_group >= 0, "worker process group must be queryable");
+        assert_ne!(
+            worker_process_group,
+            backend_process_group,
+            "plugin workers must not share the backend foreground process group; otherwise terminal SIGINT also kills workers before graceful IPC shutdown"
+        );
+        assert_eq!(
+            worker_process_group,
+            *pid as libc::pid_t,
+            "process_group(0) must make each worker the leader of its dedicated process group"
+        );
+    }
 
     let response = host
         .handle_endpoint(ping_request())
@@ -223,19 +234,27 @@ fn explicit_host_uses_process_executor_for_all_runtime_calls_and_unloads_worker(
     assert_eq!(body["plugin"], "PluginHostIntegration");
     assert_eq!(body["endpoint"], "ping");
     assert_eq!(body["loaded"], true);
+    assert!(
+        diagnostics.worker_pids.contains(
+            &(body["worker_pid"].as_u64().expect("fixture must report worker pid") as u32)
+        ),
+        "endpoint must execute in one of the pool's child processes"
+    );
 
-    // Despite four host-side runtime workers and four admitted-call slots, the current process
-    // executor must run only one top-level plugin callback inside its single worker process.
+    // Same-session requests remain sticky to one child process, whose own IPC protocol is
+    // intentionally single-flight.
+    let same_session = "process-integration-sticky-session";
     let callers = (0..2)
         .map(|_| {
             let host = Arc::clone(&host);
             std::thread::spawn(move ||
                 host
-                    .handle_endpoint(slow_request())
+                    .handle_endpoint(slow_request(same_session))
                     .expect("serialized slow endpoint call must succeed")
             )
         })
         .collect::<Vec<_>>();
+    let mut same_session_pids = Vec::new();
     for caller in callers {
         let response = caller.join().expect("concurrent caller thread must not panic");
         assert_eq!(response.status, 200);
@@ -245,8 +264,66 @@ fn explicit_host_uses_process_executor_for_all_runtime_calls_and_unloads_worker(
         assert_eq!(
             body["peak_active"],
             1,
-            "one process worker must never execute two top-level plugin callbacks concurrently"
+            "one child process must never execute two top-level plugin callbacks concurrently"
         );
+        same_session_pids.push(body["worker_pid"].as_u64().expect("slow response reports pid"));
+    }
+    assert_eq!(
+        same_session_pids[0],
+        same_session_pids[1],
+        "same-session requests must be routed to the same worker process"
+    );
+
+    // Distinct sessions should be placed on distinct processes while both workers are available.
+    let barrier = Arc::new(Barrier::new(2));
+    let parallel_callers = ["process-session-a", "process-session-b"]
+        .into_iter()
+        .map(|session_id| {
+            let host = Arc::clone(&host);
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                host.handle_endpoint(slow_request(session_id))
+                    .expect("different-session parallel call must succeed")
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut parallel_pids = Vec::new();
+    for caller in parallel_callers {
+        let response = caller.join().expect("parallel caller thread must not panic");
+        let body: serde_json::Value = serde_json::from_slice(&response.body)
+            .expect("parallel slow endpoint response must contain JSON");
+        parallel_pids.push(body["worker_pid"].as_u64().expect("slow response reports pid"));
+    }
+    assert_ne!(
+        parallel_pids[0],
+        parallel_pids[1],
+        "different sessions should use different child processes when the pool has capacity"
+    );
+
+    let session_close = host.notify_session_closed(&PluginSessionContext::new(same_session));
+    assert_eq!(session_close.notified_plugins, vec!["PluginHostIntegration"]);
+    assert!(session_close.failures.is_empty());
+    let owning_pid = same_session_pids[0];
+    let owning_session_marker = plugin
+        .parent()
+        .expect("fixture plugin directory must exist")
+        .join(format!("session-closed-{}-pid-{}.marker", same_session, owning_pid));
+    assert!(
+        owning_session_marker.is_file(),
+        "session-close callback must be routed to the same worker process that handled the session"
+    );
+    for other_pid in &diagnostics.worker_pids {
+        if u64::from(*other_pid) != owning_pid {
+            let other_marker = plugin
+                .parent()
+                .expect("fixture plugin directory must exist")
+                .join(format!("session-closed-{}-pid-{}.marker", same_session, other_pid));
+            assert!(
+                !other_marker.exists(),
+                "session-close callback must not be broadcast to non-owning worker processes"
+            );
+        }
     }
 
     host.unload_plugin(id).expect("ProcessExecutor must unload and reap the worker");

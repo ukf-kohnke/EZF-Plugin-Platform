@@ -16,14 +16,11 @@ impl PluginExecutorKind {
     }
 
     /// Maximum plugin-operation parallelism supported by the selected executor.
-    ///
-    /// The in-process executor can use the runtime worker pool, bounded by admission. The current
-    /// process executor uses one worker process and a single-flight IPC gate, so its effective
-    /// plugin-operation parallelism is one regardless of the host-side worker/admission settings.
     pub const fn max_parallel_plugin_calls(
         self,
         worker_threads: usize,
-        max_concurrent_calls: usize
+        max_concurrent_calls: usize,
+        live_process_worker_count: usize
     ) -> usize {
         match self {
             Self::InProcess => {
@@ -35,7 +32,18 @@ impl PluginExecutorKind {
                     admitted
                 }
             }
-            Self::Process => 1,
+            Self::Process => {
+                let workers = if worker_threads == 0 { 1 } else { worker_threads };
+                let admitted = if max_concurrent_calls == 0 { 1 } else { max_concurrent_calls };
+                // Unlike configured process count, the live count reflects capacity after a
+                // child exits. A fully unavailable pool therefore reports zero parallelism.
+                let process_limited = if live_process_worker_count < workers {
+                    live_process_worker_count
+                } else {
+                    workers
+                };
+                if process_limited < admitted { process_limited } else { admitted }
+            }
         }
     }
 }
@@ -58,28 +66,34 @@ pub struct PluginHealthSnapshot {
     /// Concrete execution backend used for plugin code.
     pub executor: PluginExecutorKind,
     /// Process ID of the live child worker for the process executor; `None` for in-process
-    /// execution and when the process worker has already exited.
+    /// execution and when no process worker is currently alive. In a pool this is the first live
+    /// worker PID retained for compatibility with existing consumers.
     pub worker_pid: Option<u32>,
-    /// Configured number of persistent host-side runtime worker threads for this plugin.
-    /// For process execution these threads dispatch calls to one child worker; they do not imply
-    /// that the child can execute the same number of plugin operations concurrently.
+    /// Configured number of independent PluginWorker processes. Zero for in-process execution.
+    pub worker_process_count: usize,
+    /// Number of PluginWorker processes that are currently alive.
+    pub live_worker_process_count: usize,
+    /// Process IDs of all currently live PluginWorker processes.
+    pub worker_pids: Vec<u32>,
+    /// Configured number of persistent host-side runtime worker threads for this plugin. In
+    /// process mode these threads dispatch calls across the child-process pool.
     pub worker_threads: usize,
-    /// Maximum number of admitted calls, including calls waiting in the queue or at the process
-    /// executor's single-flight IPC gate. This is not the effective plugin parallelism.
+    /// Maximum number of admitted calls, including calls waiting in the queue or at a child
+    /// process's single-flight IPC gate. This is not necessarily the effective plugin parallelism.
     pub max_concurrent_calls: usize,
     /// Maximum number of plugin operations that this executor can execute at once. This is
-    /// `min(worker_threads, max_concurrent_calls)` for in-process execution and `1` for the current
-    /// single-worker process executor.
+    /// `min(worker_threads, max_concurrent_calls)` for in-process execution and additionally
+    /// bounded by the current live process count for process execution.
     pub max_parallel_plugin_calls: usize,
     /// Configured capacity of the worker queue.
     pub queue_capacity: usize,
     /// Jobs currently waiting in the bounded runtime worker queue.
     pub queued_jobs: usize,
     /// Jobs occupying host-side runtime worker threads. In process mode, this can include calls
-    /// waiting for the single-flight IPC gate rather than executing plugin code in the child.
+    /// waiting for the selected child worker's single-flight IPC gate.
     pub running_workers: usize,
     /// Calls admitted by the runtime that have not yet completed as plugin operations. In process
-    /// mode this can include calls waiting for the child worker's single-flight IPC gate.
+    /// mode this can include calls waiting for their session-affine child worker.
     pub active_calls: usize,
     /// Admitted calls for which the caller already received a timeout, while the plugin operation
     /// itself is still running or queued.

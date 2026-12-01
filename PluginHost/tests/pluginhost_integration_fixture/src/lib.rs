@@ -188,6 +188,11 @@ impl IPlugin for PluginHostIntegration {
         }
 
         self.write_marker(&format!("session-closed-{}.marker", context.session_id));
+        self.write_marker(&format!(
+            "session-closed-{}-pid-{}.marker",
+            context.session_id,
+            std::process::id()
+        ));
         Ok(())
     }
 
@@ -285,6 +290,7 @@ impl IPlugin for PluginHostIntegration {
                         "plugin": self.name(),
                         "loaded": self.loaded,
                         "endpoint": "ping",
+                        "worker_pid": std::process::id(),
                         "worker_thread": thread::current().name().unwrap_or("unnamed"),
                         "worker_thread_id": current_worker_thread_id()
                     })
@@ -500,6 +506,7 @@ impl IPlugin for PluginHostIntegration {
                         "plugin": self.name(),
                         "loaded": self.loaded,
                         "endpoint": "slow",
+                        "worker_pid": std::process::id(),
                         "peak_active": peak
                     })
                 )

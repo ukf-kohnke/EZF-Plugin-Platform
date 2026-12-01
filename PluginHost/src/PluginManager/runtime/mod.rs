@@ -187,12 +187,27 @@ impl PluginRuntime {
     }
 
     fn record_success(&self, call_id: u64, timed_out: bool) {
+        // A successful request on a surviving child must not erase a degraded-pool signal. The
+        // pool is intentionally usable while partially degraded, but its health remains Degraded
+        // until all configured processes are available again (automatic replacement is separate).
+        let process_pool = {
+            let state = self.state.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.executor.as_deref().and_then(|executor| {
+                let configured = executor.worker_process_count();
+                (configured > 0).then(|| (configured, executor.worker_pids().len()))
+            })
+        };
         let mut health = self.health.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if timed_out {
             health.timed_out_active_calls = health.timed_out_active_calls.saturating_sub(1);
         }
 
-        if
+        if let Some((configured, live)) = process_pool.filter(|(configured, live)| live < configured) {
+            health.state = if live == 0 { PluginHealthState::Failed } else { PluginHealthState::Degraded };
+            health.last_error = Some(format!(
+                "plugin process pool degraded: {live}/{configured} workers are alive"
+            ));
+        } else if
             matches!(health.state, PluginHealthState::Ready | PluginHealthState::Degraded) &&
             health.timed_out_active_calls == 0 &&
             call_id >= health.last_failure_call_id
@@ -272,14 +287,22 @@ impl PluginRuntime {
         // Readiness/health probes must also notice a worker that exited while idle, before a new
         // endpoint happens to exercise the executor. `validate()` is non-blocking for both
         // implementations (the process executor uses Child::try_wait).
-        let (executor_kind, worker_pid, executor_error) = {
+        let (executor_kind, worker_pid, worker_process_count, live_worker_process_count, worker_pids, executor_error) = {
             let state = self.state.read().unwrap_or_else(|poisoned| poisoned.into_inner());
             match state.executor.as_deref() {
                 Some(executor) => {
                     let error = if state.destroyed { None } else { executor.validate().err() };
-                    (executor.kind(), executor.worker_pid(), error)
+                    let worker_pids = executor.worker_pids();
+                    (
+                        executor.kind(),
+                        worker_pids.first().copied(),
+                        executor.worker_process_count(),
+                        worker_pids.len(),
+                        worker_pids,
+                        error,
+                    )
                 }
-                None => (PluginExecutorKind::InProcess, None, None),
+                None => (PluginExecutorKind::InProcess, None, 0, 0, Vec::new(), None),
             }
         };
         let mut health = self.health.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -289,16 +312,31 @@ impl PluginRuntime {
                 health.last_error = Some(format!("executor unavailable: {error}"));
             }
         }
+        if worker_process_count > 0 && live_worker_process_count < worker_process_count {
+            if live_worker_process_count == 0 {
+                health.state = PluginHealthState::Failed;
+                health.last_error = Some("all plugin process workers have exited".to_owned());
+            } else if matches!(health.state, PluginHealthState::Ready | PluginHealthState::Degraded) {
+                health.state = PluginHealthState::Degraded;
+                health.last_error = Some(format!(
+                    "plugin process pool degraded: {live_worker_process_count}/{worker_process_count} workers are alive"
+                ));
+            }
+        }
         PluginHealthSnapshot {
             name,
             state: health.state,
             executor: executor_kind,
             worker_pid,
+            worker_process_count,
+            live_worker_process_count,
+            worker_pids,
             worker_threads: self.config.worker_threads,
             max_concurrent_calls: self.config.max_concurrent_calls,
             max_parallel_plugin_calls: executor_kind.max_parallel_plugin_calls(
                 self.config.worker_threads,
-                self.config.max_concurrent_calls
+                self.config.max_concurrent_calls,
+                live_worker_process_count
             ),
             queue_capacity: self.worker_pool.queue_capacity,
             queued_jobs: self.worker_pool.queued_jobs.load(Ordering::Relaxed),
@@ -353,6 +391,7 @@ mod tests {
     use crate::PluginHostInstance::PluginExecutorKind;
     use crate::PluginManager::runtime::config::{
         DEFAULT_PLUGIN_MAX_CONCURRENT_CALLS,
+        DEFAULT_PLUGIN_PROCESS_WORKER_COUNT,
         DEFAULT_PLUGIN_QUEUE_CAPACITY,
         DEFAULT_PLUGIN_WORKER_THREADS,
     };
@@ -415,16 +454,21 @@ mod tests {
 
     #[test]
     fn effective_plugin_parallelism_depends_on_executor_kind() {
-        assert_eq!(PluginExecutorKind::InProcess.max_parallel_plugin_calls(16, 32), 16);
-        assert_eq!(PluginExecutorKind::InProcess.max_parallel_plugin_calls(8, 3), 3);
-        assert_eq!(PluginExecutorKind::Process.max_parallel_plugin_calls(16, 32), 1);
-        assert_eq!(PluginExecutorKind::Process.max_parallel_plugin_calls(1, 1), 1);
+        assert_eq!(PluginExecutorKind::InProcess.max_parallel_plugin_calls(16, 32, 0), 16);
+        assert_eq!(PluginExecutorKind::InProcess.max_parallel_plugin_calls(8, 3, 0), 3);
+        assert_eq!(PluginExecutorKind::Process.max_parallel_plugin_calls(16, 32, 1), 1);
+        assert_eq!(PluginExecutorKind::Process.max_parallel_plugin_calls(16, 32, 4), 4);
+        assert_eq!(PluginExecutorKind::Process.max_parallel_plugin_calls(16, 32, 2), 2);
+        assert_eq!(PluginExecutorKind::Process.max_parallel_plugin_calls(16, 32, 0), 0);
+        assert_eq!(PluginExecutorKind::Process.max_parallel_plugin_calls(2, 1, 4), 1);
+        assert_eq!(PluginExecutorKind::Process.max_parallel_plugin_calls(1, 1, 1), 1);
     }
 
     #[test]
     fn runtime_defaults_separate_workers_admission_and_queue_capacity() {
         let config = PluginRuntimeConfig::default();
         assert_eq!(config.worker_threads, DEFAULT_PLUGIN_WORKER_THREADS);
+        assert_eq!(config.process_worker_count, DEFAULT_PLUGIN_PROCESS_WORKER_COUNT);
         assert_eq!(config.max_concurrent_calls, DEFAULT_PLUGIN_MAX_CONCURRENT_CALLS);
         assert_eq!(config.queue_capacity, DEFAULT_PLUGIN_QUEUE_CAPACITY);
     }

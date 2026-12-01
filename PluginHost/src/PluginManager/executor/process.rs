@@ -1,6 +1,7 @@
 //! Process-backed adapter for `PluginExecutor`.
 //!
-//! The process executor runs one plugin request at a time per worker and owns/reaps the child.
+//! Each process worker runs one plugin request at a time. The ProcessExecutor pool distributes
+//! calls across independent worker processes while retaining session affinity.
 //! Worker-originated database capabilities are dispatched to a bounded host broker, while logs
 //! travel over IPC with host-side plugin identity attached. Calls that exceed their deadline
 //! request cooperative cancellation and force-terminate/reap the worker after a bounded grace
@@ -21,9 +22,11 @@ use PluginAbi::{
 };
 use PluginContracts::ApiContract::{
     PluginEndpointError,
+    PluginEndpointRequest,
     PluginEndpointResponse,
     PluginLifecycleError,
     PluginManifest,
+    PluginSessionContext,
     PluginKind,
     PluginDatabaseCapabilityRequest,
 };
@@ -58,6 +61,7 @@ use PluginIpc::{
 use std::path::{ Path, PathBuf };
 use std::ffi::OsString;
 use std::sync::atomic::{ AtomicBool, AtomicU64, AtomicUsize, Ordering };
+use std::collections::HashMap;
 use std::sync::{ mpsc, Mutex };
 use std::thread::{ self, JoinHandle };
 use std::time::{ Duration, Instant };
@@ -388,7 +392,7 @@ struct CapabilityJob {
     context: PluginCallContext,
 }
 
-struct ProcessExecutor {
+struct ProcessWorkerExecutor {
     supervisor: Arc<WorkerSupervisor>,
     writer: Arc<Mutex<UnixStream>>,
     events: Mutex<mpsc::Receiver<ReaderEvent>>,
@@ -407,10 +411,14 @@ struct ProcessExecutor {
     destroyed: AtomicBool,
     plugin_name: String,
     plugin_kind: PluginKind,
+    manifest: PluginManifest,
     capability_sender: mpsc::SyncSender<CapabilityJob>,
+    on_unload_completed: AtomicBool,
+    // 0 = not completed, 1 = graceful success, 2 = process termination confirmed.
+    destroy_outcome: AtomicUsize,
 }
 
-impl ProcessExecutor {
+impl ProcessWorkerExecutor {
     fn start(
         plugin_path: &Path,
         _config: &PluginRuntimeConfig,
@@ -719,7 +727,10 @@ impl ProcessExecutor {
             destroyed: AtomicBool::new(false),
             plugin_name,
             plugin_kind,
+            manifest,
             capability_sender,
+            on_unload_completed: AtomicBool::new(false),
+            destroy_outcome: AtomicUsize::new(0),
         })
     }
 
@@ -1237,6 +1248,13 @@ impl ProcessExecutor {
         self.socket_directory.cleanup();
     }
 
+    fn pid_if_alive(&self) -> Option<u32> {
+        match self.supervisor.poll_exit() {
+            Ok(None) => Some(self.supervisor.pid),
+            Ok(Some(_)) | Err(_) => None,
+        }
+    }
+
     fn close_transport_and_join_reader(&self) {
         let writer = self.writer.lock().unwrap_or_else(|p| p.into_inner());
         let _ = writer.shutdown(Shutdown::Both);
@@ -1253,13 +1271,13 @@ impl ProcessExecutor {
     }
 }
 
-impl PluginExecutor for ProcessExecutor {
+impl PluginExecutor for ProcessWorkerExecutor {
     fn kind(&self) -> PluginExecutorKind {
         PluginExecutorKind::Process
     }
 
     fn worker_pid(&self) -> Option<u32> {
-        (!self.supervisor.terminated.load(Ordering::Acquire)).then_some(self.supervisor.pid)
+        self.pid_if_alive()
     }
 
     fn validate(&self) -> Result<(), String> {
@@ -1352,20 +1370,36 @@ impl PluginExecutor for ProcessExecutor {
     }
 
     fn on_unload(&self, context: &PluginCallContext) -> Result<PluginLifecycleStatus, String> {
-        match self.invoke_lifecycle(InvokeOperation::OnUnload, context) {
+        if self.on_unload_completed.load(Ordering::Acquire) {
+            return Ok(PluginLifecycleStatus::Success);
+        }
+        let result = match self.invoke_lifecycle(InvokeOperation::OnUnload, context) {
             Err(error) if self.supervisor.terminated.load(Ordering::Acquire) => {
                 log::warn!(
                     "plugin worker exit/reaping was confirmed before graceful on_unload completion: {}",
                     error
                 );
                 self.destroyed.store(true, Ordering::Release);
+                self.destroy_outcome.store(2, Ordering::Release);
                 Ok(PluginLifecycleStatus::ForcedTermination)
             }
             result => result,
+        };
+        if matches!(result, Ok(PluginLifecycleStatus::Success)) {
+            self.on_unload_completed.store(true, Ordering::Release);
         }
+        if matches!(result, Ok(PluginLifecycleStatus::ForcedTermination)) {
+            self.destroy_outcome.store(2, Ordering::Release);
+        }
+        result
     }
 
     fn destroy(&self, context: &PluginCallContext) -> Result<PluginLifecycleStatus, String> {
+        match self.destroy_outcome.load(Ordering::Acquire) {
+            1 => return Ok(PluginLifecycleStatus::Success),
+            2 => return Ok(PluginLifecycleStatus::ForcedTermination),
+            _ => {}
+        }
         let status = match self.invoke_lifecycle(InvokeOperation::Destroy, context) {
             Ok(status) => status,
             Err(error) if self.supervisor.terminated.load(Ordering::Acquire) => {
@@ -1374,6 +1408,7 @@ impl PluginExecutor for ProcessExecutor {
                     error
                 );
                 self.destroyed.store(true, Ordering::Release);
+                self.destroy_outcome.store(2, Ordering::Release);
                 return Ok(PluginLifecycleStatus::ForcedTermination);
             }
             Err(error) => {
@@ -1387,12 +1422,22 @@ impl PluginExecutor for ProcessExecutor {
             // do not keep a destroyed plugin registered solely because shutdown acknowledgement failed.
             if !self.graceful_shutdown_after_destroy() {
                 if self.supervisor.terminated.load(Ordering::Acquire) {
+                    self.destroy_outcome.store(2, Ordering::Release);
                     return Ok(PluginLifecycleStatus::ForcedTermination);
                 }
                 return Err(
                     "graceful worker shutdown failed and process termination/reaping could not be confirmed; unload may be retried".to_owned()
                 );
             }
+        }
+        match status {
+            PluginLifecycleStatus::Success => {
+                self.destroy_outcome.store(1, Ordering::Release);
+            }
+            PluginLifecycleStatus::ForcedTermination => {
+                self.destroy_outcome.store(2, Ordering::Release);
+            }
+            PluginLifecycleStatus::Failed(_) => {}
         }
         Ok(status)
     }
@@ -1412,9 +1457,430 @@ impl PluginExecutor for ProcessExecutor {
     }
 }
 
-impl Drop for ProcessExecutor {
+impl Drop for ProcessWorkerExecutor {
     fn drop(&mut self) {
         self.force_stop("process executor dropped");
+    }
+}
+
+const MAX_PROCESS_WORKER_COUNT: usize = 16;
+
+struct ProcessPoolSchedulingState {
+    in_flight: Vec<usize>,
+    next_worker: usize,
+    /// Session affinity is required for plugins with process-local session caches. A session is
+    /// assigned once and remains on that process until its on_session_closed callback succeeds.
+    session_workers: HashMap<String, usize>,
+}
+
+struct ProcessWorkerLease<'a> {
+    scheduler: &'a Mutex<ProcessPoolSchedulingState>,
+    worker_index: usize,
+}
+
+impl Drop for ProcessWorkerLease<'_> {
+    fn drop(&mut self) {
+        let mut scheduler = self.scheduler.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(active) = scheduler.in_flight.get_mut(self.worker_index) {
+            *active = active.saturating_sub(1);
+        }
+    }
+}
+
+/// A pool of independent PluginWorker processes behind the existing single-executor contract.
+/// Each child still handles one top-level IPC operation at a time; parallelism comes from routing
+/// different calls to different children. Session-scoped calls are sticky to one child so
+/// process-local plugin caches (for example VariantFilter) remain coherent.
+struct ProcessExecutor {
+    workers: Vec<ProcessWorkerExecutor>,
+    scheduler: Mutex<ProcessPoolSchedulingState>,
+}
+
+impl ProcessExecutor {
+    fn start(
+        plugin_path: &Path,
+        config: &PluginRuntimeConfig,
+        process_config: &ProcessExecutorConfig,
+        database: Option<PluginContracts::ApiContract::PluginDatabaseCapability>,
+        database_dispatcher: DatabaseDispatcher
+    ) -> Result<Self, String> {
+        let worker_count = config.process_worker_count;
+        if worker_count == 0 || worker_count > MAX_PROCESS_WORKER_COUNT {
+            return Err(
+                format!(
+                    "process_worker_count must be between 1 and {MAX_PROCESS_WORKER_COUNT}, got {worker_count}"
+                )
+            );
+        }
+
+        let mut workers: Vec<ProcessWorkerExecutor> = Vec::with_capacity(worker_count);
+        let mut expected_identity: Option<(String, PluginKind, PluginManifest)> = None;
+        for index in 0..worker_count {
+            let worker = match ProcessWorkerExecutor::start(
+                plugin_path,
+                config,
+                process_config,
+                database,
+                database_dispatcher.clone()
+            ) {
+                Ok(worker) => worker,
+                Err(error) => {
+                    for worker in &workers {
+                        worker.force_stop("another process worker failed during pool startup");
+                    }
+                    return Err(
+                        format!("could not start plugin process worker {}/{}: {error}", index + 1, worker_count)
+                    );
+                }
+            };
+
+            let identity = (
+                worker.plugin_name.clone(),
+                worker.plugin_kind,
+                worker.manifest.clone(),
+            );
+            if let Some(expected) = expected_identity.as_ref() {
+                if expected != &identity {
+                    worker.force_stop("plugin identity differed from pool startup workers");
+                    for worker in &workers {
+                        worker.force_stop("plugin identity differed during pool startup");
+                    }
+                    return Err(
+                        format!(
+                            "plugin worker {index} returned inconsistent manifest identity or endpoint contract: expected {:?}, got {:?}",
+                            expected,
+                            identity
+                        )
+                    );
+                }
+            } else {
+                expected_identity = Some(identity);
+            }
+            log::info!(
+                "started plugin process worker: plugin={} worker_index={} worker_count={} pid={}",
+                worker.plugin_name,
+                index,
+                worker_count,
+                worker.supervisor.pid
+            );
+            workers.push(worker);
+        }
+
+        Ok(Self {
+            workers,
+            scheduler: Mutex::new(ProcessPoolSchedulingState {
+                in_flight: vec![0; worker_count],
+                next_worker: 0,
+                session_workers: HashMap::new(),
+            }),
+        })
+    }
+
+    fn reserve_worker(
+        &self,
+        session_id: Option<&str>
+    ) -> Result<(usize, ProcessWorkerLease<'_>), String> {
+        let mut scheduler = self.scheduler.lock().unwrap_or_else(|p| p.into_inner());
+
+        if let Some(session_id) = session_id.filter(|value| !value.trim().is_empty()) {
+            if let Some(worker_index) = scheduler.session_workers.get(session_id).copied() {
+                self.workers[worker_index].validate().map_err(|error| {
+                    format!(
+                        "session-affine plugin worker {} for session is unavailable: {error}",
+                        worker_index
+                    )
+                })?;
+                scheduler.in_flight[worker_index] += 1;
+                return Ok((
+                    worker_index,
+                    ProcessWorkerLease { scheduler: &self.scheduler, worker_index },
+                ));
+            }
+        }
+
+        let worker_count = self.workers.len();
+        let start = scheduler.next_worker % worker_count;
+        let mut best: Option<(usize, usize)> = None;
+        let mut failures = Vec::new();
+        for offset in 0..worker_count {
+            let index = (start + offset) % worker_count;
+            match self.workers[index].validate() {
+                Ok(()) => {
+                    let active = scheduler.in_flight[index];
+                    if best.map_or(true, |(_, best_active)| active < best_active) {
+                        best = Some((index, active));
+                    }
+                }
+                Err(error) => failures.push(format!("worker {index}: {error}")),
+            }
+        }
+
+        let Some((worker_index, _)) = best else {
+            return Err(
+                format!(
+                    "all {} plugin process workers are unavailable: {}",
+                    worker_count,
+                    failures.join("; ")
+                )
+            );
+        };
+
+        scheduler.in_flight[worker_index] += 1;
+        scheduler.next_worker = (worker_index + 1) % worker_count;
+        if let Some(session_id) = session_id.filter(|value| !value.trim().is_empty()) {
+            scheduler.session_workers.insert(session_id.to_owned(), worker_index);
+        }
+        Ok((worker_index, ProcessWorkerLease { scheduler: &self.scheduler, worker_index }))
+    }
+
+    fn reserve_existing_session_worker(
+        &self,
+        session_id: &str
+    ) -> Result<Option<(usize, ProcessWorkerLease<'_>)>, String> {
+        let mut scheduler = self.scheduler.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(worker_index) = scheduler.session_workers.get(session_id).copied() else {
+            return Ok(None);
+        };
+        self.workers[worker_index].validate().map_err(|error| {
+            format!("session-affine plugin worker {worker_index} is unavailable: {error}")
+        })?;
+        scheduler.in_flight[worker_index] += 1;
+        Ok(Some((
+            worker_index,
+            ProcessWorkerLease { scheduler: &self.scheduler, worker_index },
+        )))
+    }
+
+    fn reserve_stateless_worker(&self) -> Result<(usize, ProcessWorkerLease<'_>), String> {
+        self.reserve_worker(None)
+    }
+
+    fn run_lifecycle_on_all(
+        &self,
+        context: &PluginCallContext,
+        operation: &'static str,
+        callback: fn(
+            &ProcessWorkerExecutor,
+            &PluginCallContext
+        ) -> Result<PluginLifecycleStatus, String>
+    ) -> Result<PluginLifecycleStatus, String> {
+        let outcomes = thread::scope(|scope| {
+            let handles = self.workers
+                .iter()
+                .enumerate()
+                .map(|(index, worker)| {
+                    let handle = scope.spawn(move || callback(worker, context));
+                    (index, handle)
+                })
+                .collect::<Vec<_>>();
+            handles
+                .into_iter()
+                .map(|(index, handle)| {
+                    let result = handle.join().unwrap_or_else(|_| {
+                        Err(format!("plugin process worker {index} panicked during {operation}"))
+                    });
+                    (index, result)
+                })
+                .collect::<Vec<_>>()
+        });
+
+        let mut forced_termination = false;
+        let mut failed_status = None;
+        let mut errors = Vec::new();
+        for (index, outcome) in outcomes {
+            match outcome {
+                Ok(PluginLifecycleStatus::Success) => {}
+                Ok(PluginLifecycleStatus::ForcedTermination) => forced_termination = true,
+                Ok(PluginLifecycleStatus::Failed(status)) => {
+                    failed_status.get_or_insert(status);
+                }
+                Err(error) => errors.push(format!("worker {index}: {error}")),
+            }
+        }
+
+        if forced_termination {
+            // A process pool is one registered plugin runtime. If one child has already been
+            // lost during a lifecycle transition, stop/reap all siblings and report one explicit
+            // non-graceful outcome rather than leaving a partially unloaded pool registered.
+            for worker in &self.workers {
+                worker.force_stop("sibling worker terminated during plugin lifecycle operation");
+            }
+            return Ok(PluginLifecycleStatus::ForcedTermination);
+        }
+        if !errors.is_empty() {
+            return Err(format!("plugin {operation} failed: {}", errors.join("; ")));
+        }
+        if let Some(status) = failed_status {
+            return Ok(PluginLifecycleStatus::Failed(status));
+        }
+        Ok(PluginLifecycleStatus::Success)
+    }
+}
+
+impl PluginExecutor for ProcessExecutor {
+    fn kind(&self) -> PluginExecutorKind {
+        PluginExecutorKind::Process
+    }
+
+    fn worker_pid(&self) -> Option<u32> {
+        self.worker_pids().into_iter().next()
+    }
+
+    fn worker_process_count(&self) -> usize {
+        self.workers.len()
+    }
+
+    fn live_worker_process_count(&self) -> usize {
+        self.worker_pids().len()
+    }
+
+    fn worker_pids(&self) -> Vec<u32> {
+        self.workers.iter().filter_map(|worker| worker.pid_if_alive()).collect()
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        let live = self.workers.iter().filter(|worker| worker.validate().is_ok()).count();
+        if live == 0 {
+            Err("all plugin process workers have exited or are unavailable".to_owned())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn validate_for_lifecycle(&self) -> Result<(), String> {
+        // A partially degraded pool can still be cleaned up. If a prior destroy attempt marked
+        // one child destroyed but could not confirm process reaping, retry that child's kill/wait
+        // path first. A process pool is one registered plugin: once one member has crossed the
+        // destroy boundary, do not leave sibling instances alive if termination is required.
+        if self.workers.iter().all(|worker| worker.supervisor.terminated.load(Ordering::Acquire)) {
+            return Ok(());
+        }
+
+        let mut retried_destroyed_child = false;
+        for worker in &self.workers {
+            if
+                worker.destroyed.load(Ordering::Acquire) &&
+                !worker.supervisor.terminated.load(Ordering::Acquire)
+            {
+                retried_destroyed_child = true;
+                let _ = worker.validate_for_lifecycle();
+            }
+        }
+        if retried_destroyed_child {
+            for worker in &self.workers {
+                worker.force_stop(
+                    "process pool teardown retry after a child destroy/shutdown did not complete"
+                );
+            }
+            return Err(if self.process_exit_confirmed() {
+                "a plugin process worker required forced termination during lifecycle retry".to_owned()
+            } else {
+                "process pool teardown remains incomplete because not all child processes could be reaped".to_owned()
+            });
+        }
+        self.validate()
+    }
+
+    fn name_bytes(&self, context: &PluginCallContext) -> Result<Vec<u8>, String> {
+        let (index, _lease) = self.reserve_stateless_worker()?;
+        self.workers[index].name_bytes(context)
+    }
+
+    fn manifest_bytes(&self, context: &PluginCallContext) -> Result<Vec<u8>, String> {
+        let (index, _lease) = self.reserve_stateless_worker()?;
+        self.workers[index].manifest_bytes(context)
+    }
+
+    fn is_loaded(&self, context: &PluginCallContext) -> Result<bool, String> {
+        for worker in &self.workers {
+            if !worker.is_loaded(context)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn handle_endpoint(
+        &self,
+        request_bytes: &[u8],
+        context: &PluginCallContext
+    ) -> Result<Result<PluginEndpointResponse, PluginEndpointError>, String> {
+        let request: PluginEndpointRequest = serde_json::from_slice(request_bytes)
+            .map_err(|error| format!("could not read session affinity from plugin request: {error}"))?;
+        let session_id = request.principal.session_id.as_str();
+        let (index, _lease) = self.reserve_worker(Some(session_id))?;
+        self.workers[index].handle_endpoint(request_bytes, context)
+    }
+
+    fn on_session_closed(
+        &self,
+        request_bytes: &[u8],
+        context: &PluginCallContext
+    ) -> Result<Result<(), PluginLifecycleError>, String> {
+        let session: PluginSessionContext = serde_json::from_slice(request_bytes)
+            .map_err(|error| format!("could not decode plugin session-close context: {error}"))?;
+        let Some((index, _lease)) = self.reserve_existing_session_worker(&session.session_id)? else {
+            // No endpoint from this session has been routed to this process pool, so it has no
+            // process-local session state to clear.
+            return Ok(Ok(()));
+        };
+        let result = self.workers[index].on_session_closed(request_bytes, context)?;
+        if result.is_ok() {
+            let mut scheduler = self.scheduler.lock().unwrap_or_else(|p| p.into_inner());
+            if scheduler.session_workers.get(&session.session_id) == Some(&index) {
+                scheduler.session_workers.remove(&session.session_id);
+            }
+        }
+        Ok(result)
+    }
+
+    fn execute_database(
+        &self,
+        request_bytes: &[u8],
+        context: &PluginCallContext
+    ) -> Result<
+        Result<DatabaseContracts::DatabaseResponse, DatabaseContracts::DatabaseError>,
+        String
+    > {
+        let (index, _lease) = self.reserve_stateless_worker()?;
+        self.workers[index].execute_database(request_bytes, context)
+    }
+
+    fn execute_database_bytes(
+        &self,
+        request_bytes: &[u8],
+        context: &PluginCallContext
+    ) -> Result<Vec<u8>, String> {
+        let (index, _lease) = self.reserve_stateless_worker()?;
+        self.workers[index].execute_database_bytes(request_bytes, context)
+    }
+
+    fn on_unload(&self, context: &PluginCallContext) -> Result<PluginLifecycleStatus, String> {
+        self.run_lifecycle_on_all(context, "on_unload", ProcessWorkerExecutor::on_unload)
+    }
+
+    fn destroy(&self, context: &PluginCallContext) -> Result<PluginLifecycleStatus, String> {
+        self.run_lifecycle_on_all(context, "destroy", ProcessWorkerExecutor::destroy)
+    }
+
+    fn lifecycle_escalation_grace(&self) -> Duration {
+        self.workers
+            .iter()
+            .map(|worker| worker.lifecycle_escalation_grace())
+            .max()
+            .unwrap_or(Duration::ZERO)
+    }
+
+    fn process_exit_confirmed(&self) -> bool {
+        self.workers
+            .iter()
+            .all(|worker| worker.supervisor.terminated.load(Ordering::Acquire))
+    }
+
+    fn emergency_shutdown(&self) {
+        for worker in &self.workers {
+            worker.emergency_shutdown();
+        }
     }
 }
 
@@ -2223,7 +2689,7 @@ fn execute_database_capability(
     ))?;
 
     // Extend the upstream cancellation check with the parent call's deadline. This matters when
-    // the DB provider is itself another ProcessExecutor: its ABI cancellation callback must see
+    // the DB provider is itself another process worker: its ABI cancellation callback must see
     // the endpoint deadline even if the endpoint process has already received Cancel.
     let upstream_cancellation = context.cancellation_token();
     let deadline = context.deadline();

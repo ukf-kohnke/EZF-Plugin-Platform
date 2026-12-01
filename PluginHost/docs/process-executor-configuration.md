@@ -27,6 +27,26 @@ let host = PluginHostInstance::new(PluginHostConfig {
 });
 ```
 
+For process mode, configure the number of child processes through `PluginRuntimeConfig`:
+
+```rust
+let mut runtime = PluginRuntimeConfig::default();
+runtime.process_worker_count = 4;
+```
+
+Each process owns an independent plugin instance and handles one top-level IPC operation at a
+time. Effective plugin parallelism is bounded by
+`min(worker_threads, max_concurrent_calls, process_worker_count)`. Requests with the same non-empty
+`principal.session_id` stay on the same worker until `on_session_closed` succeeds; this preserves
+process-local session caches. Session-close callbacks are routed to the owning process. Stateless
+operations use least-in-flight worker selection. Unload and destroy are applied to every process
+in the pool.
+
+The default count is `1` for backwards compatibility. EZF-Backend exposes this setting as
+`EZF_PLUGIN_PROCESS_WORKERS` (range 1–16). Increasing it creates additional plugin instances, so
+plugins with process-local global state or external side effects must be reviewed before enabling
+pooling. Automatic worker restart/retry is not part of this implementation.
+
 ## Konfigurationsfelder
 
 - `worker_binary`: Optionaler absoluter Pfad zum `ezf-plugin-worker`. `None` sucht das Worker-Binary
@@ -48,6 +68,9 @@ let host = PluginHostInstance::new(PluginHostConfig {
   und verbietet Loader-/Runtime-Steuerungsvariablen; für Domain-Plugins werden zusätzlich
   secret-/datenbankähnliche Variablennamen abgelehnt.
 - `cancellation_grace` und `shutdown_timeout`: Zeitfenster für Cancellation- und Shutdown-Eskalation.
+- `PluginRuntimeConfig::process_worker_count`: Anzahl unabhängiger PluginWorker-Prozesse je Plugin;
+  Standard ist `1`. Die effektive Parallelität ist durch `worker_threads`, `max_concurrent_calls`
+  und diese Prozessanzahl begrenzt.
 
 Die Zeitbudgets werden auf 10 ms bis 30 s bzw. 100 ms bis 15 s begrenzt. DataSource-Worker benötigen
 zusätzlich eine nichtleere TCP-Portliste (1 bis 32 Ports) und die externe Egress-Policy-Bestätigung.
@@ -56,6 +79,9 @@ zusätzlich eine nichtleere TCP-Portliste (1 bis 32 Ports) und die externe Egres
 
 Die Anwendung darf weiterhin Umgebungsvariablen als Deployment-Konfiguration verwenden. Sie liest
 und validiert diese aber an ihrer Composition Root (im EZF-Backend beispielsweise
-`BackendSrv::plugin_host_config`) und übergibt danach `ProcessExecutorConfig` explizit an den Host.
-`PluginTestHost` besitzt eine eigene CLI-seitige Konfigurationsübersetzung. Änderungen an der
-Prozessumgebung nach Erzeugung einer Host-Instanz beeinflussen deren Konfiguration nicht.
+`BackendSrv::plugin_host_config`) und übergibt danach `PluginRuntimeConfig` und
+`ProcessExecutorConfig` explizit an den Host. `EZF_PLUGIN_PROCESS_WORKERS` steuert die
+Prozessanzahl im Prozessmodus (1–16).
+`PluginTestHost` besitzt eine eigene CLI-seitige Konfigurationsübersetzung und unterstützt
+`--process-workers <n>` (1–16). Änderungen an der Prozessumgebung nach Erzeugung einer Host-Instanz
+beeinflussen deren Konfiguration nicht.

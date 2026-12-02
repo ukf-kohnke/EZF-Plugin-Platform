@@ -3,11 +3,9 @@
 //! Linux uses Landlock/seccomp. macOS uses Seatbelt for the DomainPlugin profile; the macOS
 //! DataSourcePlugin profile remains unavailable until its M2 egress policy is implemented.
 
-#[cfg(not(target_os = "macos"))]
-use PluginIpc::SandboxProfile;
 use std::path::{Path, PathBuf};
 #[cfg(not(target_os = "macos"))]
-use std::path::{ Path, PathBuf };
+use PluginIpc::SandboxProfile;
 
 #[derive(Debug)]
 pub(crate) struct SandboxReport {

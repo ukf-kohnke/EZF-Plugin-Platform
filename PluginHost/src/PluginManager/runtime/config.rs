@@ -30,11 +30,13 @@ pub struct PluginRuntimeConfig {
     /// returns and the runtime stays registered until that result is observed.
     pub lifecycle_timeout: Duration,
     /// Number of persistent host-side runtime threads available to dispatch this plugin's calls.
-    /// In process mode, actual plugin parallelism is additionally bounded by
-    /// `process_worker_count` because each child process executes one top-level call at a time.
+    /// In process mode, actual plugin parallelism is additionally bounded by the current number
+    /// of live child processes. The process pool may grow above `process_worker_count` up to the
+    /// configured `ProcessExecutorConfig::max_worker_count`.
     pub worker_threads: usize,
-    /// Number of independent PluginWorker processes created for this plugin in process mode.
-    /// Each process owns an independent plugin instance. Requests with the same non-empty
+    /// Minimum number of independent PluginWorker processes created for this plugin in process
+    /// mode. `ProcessExecutorConfig::max_worker_count` may permit the pool to grow above this
+    /// minimum. Each process owns an independent plugin instance. Requests with the same non-empty
     /// session_id are routed to the same process until that session is closed. Ignored by the
     /// in-process executor.
     pub process_worker_count: usize,

@@ -25,6 +25,47 @@ pub(crate) fn from_environment(enabled: bool) -> Result<ProcessExecutorConfig, S
         Duration::from_millis(100),
         Duration::from_secs(15)
     )?;
+    config.max_worker_count = optional_usize("EZF_PLUGIN_PROCESS_MAX_WORKERS", 16)?;
+    config.scale_up_in_flight_per_worker = optional_usize(
+        "EZF_PLUGIN_PROCESS_SCALE_UP_IN_FLIGHT_PER_WORKER",
+        64
+    )?.unwrap_or(config.scale_up_in_flight_per_worker);
+    config.scale_up_cooldown = duration(
+        "EZF_PLUGIN_PROCESS_SCALE_UP_COOLDOWN_MS",
+        config.scale_up_cooldown,
+        Duration::from_millis(100),
+        Duration::from_secs(600)
+    )?;
+    config.scale_down_cooldown = duration(
+        "EZF_PLUGIN_PROCESS_SCALE_DOWN_COOLDOWN_MS",
+        config.scale_down_cooldown,
+        Duration::from_millis(100),
+        Duration::from_secs(600)
+    )?;
+    config.scale_down_idle_after = duration(
+        "EZF_PLUGIN_PROCESS_SCALE_DOWN_IDLE_MS",
+        config.scale_down_idle_after,
+        Duration::from_secs(1),
+        Duration::from_secs(86_400)
+    )?;
+    config.supervisor_poll_interval = duration(
+        "EZF_PLUGIN_PROCESS_SUPERVISOR_INTERVAL_MS",
+        config.supervisor_poll_interval,
+        Duration::from_millis(50),
+        Duration::from_secs(10)
+    )?;
+    config.restart_backoff_initial = duration(
+        "EZF_PLUGIN_PROCESS_RESTART_BACKOFF_INITIAL_MS",
+        config.restart_backoff_initial,
+        Duration::from_millis(100),
+        Duration::from_secs(60)
+    )?;
+    config.restart_backoff_max = duration(
+        "EZF_PLUGIN_PROCESS_RESTART_BACKOFF_MAX_MS",
+        config.restart_backoff_max,
+        Duration::from_millis(100),
+        Duration::from_secs(600)
+    )?;
 
     config.sandbox.default_profile = match std::env::var("EZF_PLUGIN_SANDBOX_PROFILE") {
         Ok(value) => Some(profile(&value)?),
@@ -115,6 +156,21 @@ fn duration(
         return Err(format!("{name} must be between {min:?} and {max:?}"));
     }
     Ok(value)
+}
+
+fn optional_usize(name: &str, maximum: usize) -> Result<Option<usize>, String> {
+    match std::env::var(name) {
+        Ok(raw) => {
+            let value = raw.trim().parse::<usize>()
+                .map_err(|_| format!("{name} must be a positive integer"))?;
+            if value == 0 || value > maximum {
+                return Err(format!("{name} must be between 1 and {maximum}"));
+            }
+            Ok(Some(value))
+        }
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(error) => Err(format!("could not read {name}: {error}")),
+    }
 }
 
 fn paths(name: &str) -> Vec<PathBuf> {

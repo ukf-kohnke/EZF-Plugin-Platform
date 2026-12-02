@@ -21,6 +21,7 @@ use PluginContracts::PluginAbi::{
 use PluginHost::PluginHostInstance::{
     PluginExecutorKind,
     PluginExecutorSelection,
+    PluginHealthState,
     PluginHostConfig,
     PluginHostInstance,
     PluginRuntimeConfig,
@@ -31,7 +32,7 @@ use std::fs;
 use std::path::{ Path, PathBuf };
 use std::process::Command;
 use std::sync::{ atomic::{ AtomicUsize, Ordering }, Arc, Barrier, Mutex };
-use std::time::Duration;
+use std::time::{ Duration, Instant };
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 static DB_EXECUTOR_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -113,9 +114,8 @@ impl Drop for EnvGuard {
     }
 }
 
-fn process_host() -> Arc<PluginHostInstance> {
+fn process_host_with_config(mut process_executor: ProcessExecutorConfig) -> Arc<PluginHostInstance> {
     let worker = PathBuf::from(env!("CARGO_BIN_EXE_ezf-plugin-worker"));
-    let mut process_executor = ProcessExecutorConfig::default();
     process_executor.worker_binary = Some(worker);
     process_executor.sandbox.allow_unconfined = true;
     process_executor.cancellation_grace = Duration::from_millis(100);
@@ -127,6 +127,10 @@ fn process_host() -> Arc<PluginHostInstance> {
         process_executor,
     };
     Arc::new(PluginHostInstance::new(config))
+}
+
+fn process_host() -> Arc<PluginHostInstance> {
+    process_host_with_config(ProcessExecutorConfig::default())
 }
 
 fn ping_request() -> PluginEndpointRequest {
@@ -169,6 +173,12 @@ fn slow_request(session_id: &str) -> PluginEndpointRequest {
             session_id: session_id.to_owned(),
         },
     }
+}
+
+fn slow_hold_request(session_id: &str) -> PluginEndpointRequest {
+    let mut request = slow_request(session_id);
+    request.raw_query = Some("hold=true".to_owned());
+    request
 }
 
 #[test]
@@ -333,6 +343,182 @@ fn explicit_host_uses_process_executor_for_all_runtime_calls_and_unloads_worker(
             .parent()
             .and_then(Path::parent)
             .and_then(Path::parent)
+            .unwrap_or_else(|| Path::new("/nonexistent"))
+    );
+}
+
+#[test]
+fn process_pool_scales_up_under_pressure_and_scales_down_after_idle_session_close() {
+    let _serial = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _fixture_mode = EnvGuard::set("EZF_PLUGIN_FIXTURE_MODE", "normal");
+    let mut process_executor = ProcessExecutorConfig::default();
+    process_executor.max_worker_count = Some(2);
+    process_executor.scale_up_in_flight_per_worker = 1;
+    process_executor.scale_up_cooldown = Duration::from_millis(100);
+    process_executor.scale_down_idle_after = Duration::from_secs(1);
+    process_executor.scale_down_cooldown = Duration::from_millis(100);
+    process_executor.supervisor_poll_interval = Duration::from_millis(50);
+    let host = process_host_with_config(process_executor);
+    let plugin = build_real_plugin();
+
+    let mut runtime = PluginRuntimeConfig::default();
+    runtime.call_timeout = Duration::from_secs(15);
+    runtime.lifecycle_timeout = Duration::from_secs(3);
+    runtime.process_worker_count = 1;
+    runtime.worker_threads = 4;
+    runtime.max_concurrent_calls = 4;
+    runtime.queue_capacity = 4;
+    let id = host.load_plugin_file_with_config(&plugin, runtime)
+        .expect("dynamic process pool must load with one minimum worker");
+
+    let first_host = Arc::clone(&host);
+    let first_call = std::thread::spawn(move || {
+        first_host.handle_endpoint(slow_hold_request("autoscale-session-a"))
+    });
+    let marker = plugin.parent().expect("fixture directory exists").join("slow-entered.marker");
+    let marker_deadline = Instant::now() + Duration::from_secs(5);
+    while !marker.is_file() && Instant::now() < marker_deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(marker.is_file(), "first request must enter the initial worker");
+
+    let scale_deadline = Instant::now() + Duration::from_secs(8);
+    let scaled_snapshot = loop {
+        let snapshot = host.plugin_health_by_name("PluginHostIntegration")
+            .expect("plugin health must remain available during scale-up");
+        if snapshot.worker_process_count == 2 && snapshot.live_worker_process_count == 2 {
+            break snapshot;
+        }
+        assert!(Instant::now() < scale_deadline, "process pool did not scale up to two workers; last snapshot: {:?}", snapshot);
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    assert_eq!(scaled_snapshot.worker_pids.len(), 2);
+
+    // The first worker is still occupied by session A. A new session must be dispatched to the
+    // newly-created worker, giving real parallelism instead of queuing behind the first process.
+    let second_host = Arc::clone(&host);
+    let second_call = std::thread::spawn(move || {
+        second_host.handle_endpoint(slow_request("autoscale-session-b"))
+    });
+    let second_response = second_call.join().expect("second endpoint caller must not panic")
+        .expect("second endpoint must succeed");
+    assert_eq!(second_response.status, 200);
+    let second_body: serde_json::Value = serde_json::from_slice(&second_response.body).unwrap();
+    let second_pid = second_body["worker_pid"].as_u64().expect("slow response reports worker pid");
+
+    // Keep the first request alive until the second session has completed. This makes the test
+    // assert real overlap on different processes instead of merely observing a pool that happened
+    // to scale after the first short request had already finished.
+    let release_marker = plugin.parent().expect("fixture directory exists").join("slow-release.marker");
+    fs::write(&release_marker, b"release").expect("first slow request must be releasable");
+    let first_response = first_call.join().expect("first endpoint caller must not panic")
+        .expect("first endpoint must succeed");
+    assert_eq!(first_response.status, 200);
+    let first_body: serde_json::Value = serde_json::from_slice(&first_response.body).unwrap();
+    let first_pid = first_body["worker_pid"].as_u64().expect("slow response reports worker pid");
+    assert_ne!(first_pid, second_pid, "different sessions must execute concurrently on separate workers");
+
+    for session_id in ["autoscale-session-a", "autoscale-session-b"] {
+        let closed = host.notify_session_closed(&PluginSessionContext::new(session_id));
+        assert!(closed.failures.is_empty(), "session close must release the worker affinity: {:?}", closed.failures);
+    }
+
+    let scale_down_deadline = Instant::now() + Duration::from_secs(8);
+    let remaining_snapshot = loop {
+        let snapshot = host.plugin_health_by_name("PluginHostIntegration")
+            .expect("plugin health must remain available during scale-down");
+        if snapshot.worker_process_count == 1 && snapshot.live_worker_process_count == 1 {
+            break snapshot;
+        }
+        assert!(Instant::now() < scale_down_deadline, "idle worker was not retired; last snapshot: {:?}", snapshot);
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let retired_pid = scaled_snapshot.worker_pids.iter()
+        .find(|pid| !remaining_snapshot.worker_pids.contains(pid))
+        .expect("one of the original worker processes must be retired");
+    let reap_deadline = Instant::now() + Duration::from_secs(3);
+    while unsafe { libc::kill(*retired_pid as libc::pid_t, 0) } == 0 && Instant::now() < reap_deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_ne!(
+        unsafe { libc::kill(*retired_pid as libc::pid_t, 0) },
+        0,
+        "scaled-down worker process must be fully terminated, not merely removed from routing"
+    );
+
+    let mut request = ping_request();
+    request.principal.session_id = "autoscale-session-a".to_owned();
+    assert_eq!(host.handle_endpoint(request).expect("minimum worker must remain ready after scale-down").status, 200);
+    host.unload_plugin(id).expect("scaled process pool must unload every remaining worker");
+    let _ = fs::remove_dir_all(
+        plugin.parent().and_then(Path::parent).and_then(Path::parent)
+            .unwrap_or_else(|| Path::new("/nonexistent"))
+    );
+}
+
+#[test]
+fn process_pool_replaces_crashed_worker_without_replaying_the_in_flight_request() {
+    let _serial = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _fixture_mode = EnvGuard::set("EZF_PLUGIN_FIXTURE_MODE", "normal");
+    let mut process_executor = ProcessExecutorConfig::default();
+    process_executor.max_worker_count = Some(1);
+    process_executor.supervisor_poll_interval = Duration::from_millis(50);
+    process_executor.restart_backoff_initial = Duration::from_millis(100);
+    process_executor.restart_backoff_max = Duration::from_millis(250);
+    let host = process_host_with_config(process_executor);
+    let plugin = build_real_plugin();
+
+    let mut runtime = PluginRuntimeConfig::default();
+    runtime.call_timeout = Duration::from_secs(15);
+    runtime.lifecycle_timeout = Duration::from_secs(3);
+    runtime.process_worker_count = 1;
+    let id = host.load_plugin_file_with_config(&plugin, runtime)
+        .expect("process pool must load before worker replacement test");
+    let initial = host.plugin_health_by_name("PluginHostIntegration")
+        .expect("initial process worker must be visible");
+    let old_pid = initial.worker_pid.expect("initial worker must have a PID");
+
+    let call_host = Arc::clone(&host);
+    let in_flight = std::thread::spawn(move || {
+        call_host.handle_endpoint(slow_hold_request("crash-recovery-session"))
+    });
+    let marker = plugin.parent().expect("fixture directory exists").join("slow-entered.marker");
+    let marker_deadline = Instant::now() + Duration::from_secs(5);
+    while !marker.is_file() && Instant::now() < marker_deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(marker.is_file(), "slow request must be active before worker termination");
+
+    let kill_result = unsafe { libc::kill(old_pid as libc::pid_t, libc::SIGKILL) };
+    assert_eq!(kill_result, 0, "test must terminate the original worker process");
+    let failed_call = in_flight.join().expect("caller thread must not panic");
+    assert!(failed_call.is_err(), "in-flight operation must fail rather than be replayed after worker loss");
+
+    let recovery_deadline = Instant::now() + Duration::from_secs(10);
+    let replacement = loop {
+        let snapshot = host.plugin_health_by_name("PluginHostIntegration")
+            .expect("plugin health must remain visible during recovery");
+        if snapshot.state == PluginHealthState::Ready &&
+            snapshot.worker_process_count == 1 &&
+            snapshot.live_worker_process_count == 1 &&
+            snapshot.worker_pid.is_some_and(|pid| pid != old_pid)
+        {
+            break snapshot;
+        }
+        assert!(Instant::now() < recovery_deadline, "worker was not replaced; last snapshot: {:?}", snapshot);
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let replacement_pid = replacement.worker_pid.expect("replacement worker must have a PID");
+    let mut request = ping_request();
+    request.principal.session_id = "crash-recovery-session".to_owned();
+    let response = host.handle_endpoint(request)
+        .expect("a new call must be accepted after replacement worker is healthy");
+    assert_eq!(response.status, 200);
+    let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(body["worker_pid"].as_u64(), Some(u64::from(replacement_pid)));
+    host.unload_plugin(id).expect("replacement worker must unload gracefully");
+    let _ = fs::remove_dir_all(
+        plugin.parent().and_then(Path::parent).and_then(Path::parent)
             .unwrap_or_else(|| Path::new("/nonexistent"))
     );
 }

@@ -150,6 +150,9 @@ impl PluginRuntime {
         if self.unloading.load(Ordering::Acquire) {
             return Err("plugin runtime is unloading".to_owned());
         }
+        if let Some(executor) = state.executor.as_deref() {
+            self.refresh_process_pool_health(executor.worker_process_count(), executor.live_worker_process_count());
+        }
 
         let health = self.health.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         match health.state {
@@ -186,10 +189,33 @@ impl PluginRuntime {
         health.last_error = Some(message.into());
     }
 
+    fn refresh_process_pool_health(&self, configured: usize, live: usize) {
+        if configured == 0 {
+            return;
+        }
+        let mut health = self.health.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if live < configured {
+            if !health.process_pool_degraded {
+                health.process_pool_previous_health = Some((health.state, health.last_error.clone()));
+            }
+            health.process_pool_degraded = true;
+            health.state = if live == 0 { PluginHealthState::Failed } else { PluginHealthState::Degraded };
+            health.last_error = Some(format!(
+                "plugin process pool degraded: {live}/{configured} workers are alive; automatic recovery is active"
+            ));
+        } else if health.process_pool_degraded {
+            health.process_pool_degraded = false;
+            if let Some((previous_state, previous_error)) = health.process_pool_previous_health.take() {
+                health.state = previous_state;
+                health.last_error = previous_error;
+            }
+        }
+    }
+
     fn record_success(&self, call_id: u64, timed_out: bool) {
         // A successful request on a surviving child must not erase a degraded-pool signal. The
         // pool is intentionally usable while partially degraded, but its health remains Degraded
-        // until all configured processes are available again (automatic replacement is separate).
+        // until the supervisor restores the desired process count.
         let process_pool = {
             let state = self.state.read().unwrap_or_else(|poisoned| poisoned.into_inner());
             state.executor.as_deref().and_then(|executor| {
@@ -197,6 +223,9 @@ impl PluginRuntime {
                 (configured > 0).then(|| (configured, executor.worker_pids().len()))
             })
         };
+        if let Some((configured, live)) = process_pool {
+            self.refresh_process_pool_health(configured, live);
+        }
         let mut health = self.health.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if timed_out {
             health.timed_out_active_calls = health.timed_out_active_calls.saturating_sub(1);
@@ -223,32 +252,61 @@ impl PluginRuntime {
     /// request timeout: the latter only means the caller stopped waiting; the plugin operation
     /// may still finish successfully afterwards.
     fn record_failure(&self, call_id: u64, message: impl Into<String>, timed_out: bool) {
-        let message = message.into();
+        let binding = message.into();
+        let msg = binding.as_str();
         // A process-backed executor can fail because the worker died, not merely because the
         // plugin returned a domain error. Revalidate before taking the health lock so a dead worker
         // transitions the runtime to Failed instead of remaining Degraded indefinitely.
-        let executor_error = {
+        let (executor_error, process_pool) = {
             let state = self.state.read().unwrap_or_else(|poisoned| poisoned.into_inner());
             if state.destroyed {
-                None
+                (None, None)
+            } else if let Some(executor) = state.executor.as_deref() {
+                (
+                    executor.validate().err(),
+                    (executor.worker_process_count() > 0).then(|| (
+                        executor.worker_process_count(),
+                        executor.live_worker_process_count()
+                    )),
+                )
             } else {
-                state.executor.as_deref().and_then(|executor| executor.validate().err())
+                (None, None)
             }
         };
+        if let Some((configured, live)) = process_pool {
+            self.refresh_process_pool_health(configured, live);
+        }
         let mut health = self.health.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if timed_out {
             health.timed_out_active_calls = health.timed_out_active_calls.saturating_sub(1);
         }
         health.last_failure_call_id = health.last_failure_call_id.max(call_id);
-        if matches!(health.state, PluginHealthState::Ready | PluginHealthState::Degraded) {
+        if health.process_pool_degraded {
+            // An empty pool is a transient infrastructure outage handled by the supervisor. Do
+            // not persist that executor error as the underlying plugin health state; it should
+            // recover when replacement workers are healthy. A domain failure while at least one
+            // worker remains alive is retained across pool recovery.
+            let live_workers = process_pool.map(|(_, live)| live).unwrap_or(0);
+            if live_workers > 0 {
+                health.process_pool_previous_health = Some((
+                    PluginHealthState::Degraded,
+                    Some(msg.to_string()),
+                ));
+            }
+            if let Some(executor_error) = executor_error {
+                health.last_error = Some(format!(
+                    "plugin process pool unavailable; {msg}; executor unavailable: {executor_error}"
+                ));
+            }
+        } else if matches!(health.state, PluginHealthState::Ready | PluginHealthState::Degraded) {
             if let Some(executor_error) = executor_error {
                 health.state = PluginHealthState::Failed;
                 health.last_error = Some(
-                    format!("{message}; executor unavailable: {executor_error}")
+                    format!("{msg}; executor unavailable: {executor_error}")
                 );
             } else {
                 health.state = PluginHealthState::Degraded;
-                health.last_error = Some(message);
+                health.last_error = Some(msg.to_string());
             }
         }
         drop(health);
@@ -258,9 +316,12 @@ impl PluginRuntime {
 
     fn record_submission_failure(&self, message: impl Into<String>) {
         let mut health = self.health.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if matches!(health.state, PluginHealthState::Ready | PluginHealthState::Degraded) {
+        let message = message.into();
+        if health.process_pool_degraded {
+            health.process_pool_previous_health = Some((PluginHealthState::Degraded, Some(message)));
+        } else if matches!(health.state, PluginHealthState::Ready | PluginHealthState::Degraded) {
             health.state = PluginHealthState::Degraded;
-            health.last_error = Some(message.into());
+            health.last_error = Some(message);
         }
         drop(health);
         self.failed_calls.fetch_add(1, Ordering::Relaxed);
@@ -269,9 +330,12 @@ impl PluginRuntime {
     fn record_request_timeout(&self, message: impl Into<String>) {
         let mut health = self.health.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         health.timed_out_active_calls = health.timed_out_active_calls.saturating_add(1);
-        if matches!(health.state, PluginHealthState::Ready | PluginHealthState::Degraded) {
+        let message = message.into();
+        if health.process_pool_degraded {
+            health.process_pool_previous_health = Some((PluginHealthState::Degraded, Some(message)));
+        } else if matches!(health.state, PluginHealthState::Ready | PluginHealthState::Degraded) {
             health.state = PluginHealthState::Degraded;
-            health.last_error = Some(message.into());
+            health.last_error = Some(message);
         }
         drop(health);
         self.timed_out_calls.fetch_add(1, Ordering::Relaxed);
@@ -305,22 +369,12 @@ impl PluginRuntime {
                 None => (PluginExecutorKind::InProcess, None, 0, 0, Vec::new(), None),
             }
         };
+        self.refresh_process_pool_health(worker_process_count, live_worker_process_count);
         let mut health = self.health.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(error) = executor_error {
             if matches!(health.state, PluginHealthState::Ready | PluginHealthState::Degraded) {
                 health.state = PluginHealthState::Failed;
                 health.last_error = Some(format!("executor unavailable: {error}"));
-            }
-        }
-        if worker_process_count > 0 && live_worker_process_count < worker_process_count {
-            if live_worker_process_count == 0 {
-                health.state = PluginHealthState::Failed;
-                health.last_error = Some("all plugin process workers have exited".to_owned());
-            } else if matches!(health.state, PluginHealthState::Ready | PluginHealthState::Degraded) {
-                health.state = PluginHealthState::Degraded;
-                health.last_error = Some(format!(
-                    "plugin process pool degraded: {live_worker_process_count}/{worker_process_count} workers are alive"
-                ));
             }
         }
         PluginHealthSnapshot {

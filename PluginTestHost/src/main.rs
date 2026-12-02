@@ -102,6 +102,7 @@ fn run() -> AppResult<i32> {
                 &plugin_file,
                 executor,
                 runtime_config(&PluginTimeouts::default(), &options),
+                &options,
                 fixtures,
                 |_, plugin_id, manifest| Ok(manifest_json(plugin_id, manifest, executor))
             )?;
@@ -133,6 +134,7 @@ fn run() -> AppResult<i32> {
                 &plugin_file,
                 executor,
                 runtime_config(&timeouts, &options),
+                &options,
                 fixtures,
                 |host, plugin_id, manifest| {
                     let endpoint_request = request.clone().into_endpoint_request()?;
@@ -207,7 +209,7 @@ fn run() -> AppResult<i32> {
                         )
                     )?;
                 let runtime = runtime_config(&scenario.timeouts, &options);
-                start_live_database_plugin(db_plugin, executor, runtime)?;
+                start_live_database_plugin(db_plugin, executor, runtime, &options)?;
                 let report_result = run_test_suite(
                     &plugin_file,
                     &scenario,
@@ -294,6 +296,7 @@ struct CliOptions {
     unload_timeout_ms: Option<u64>,
     lifecycle_timeout_ms: Option<u64>,
     process_workers: Option<usize>,
+    max_process_workers: Option<usize>,
 }
 
 fn parse_options(mut args: impl Iterator<Item = String>) -> AppResult<CliOptions> {
@@ -329,6 +332,11 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> AppResult<CliOptions
             "--process-workers" => {
                 options.process_workers = Some(
                     parse_positive_usize("--process-workers", args.next(), 16)?
+                );
+            }
+            "--max-process-workers" => {
+                options.max_process_workers = Some(
+                    parse_positive_usize("--max-process-workers", args.next(), 16)?
                 );
             }
             "--format" => {
@@ -546,6 +554,7 @@ fn run_single_plugin<F>(
     plugin_file: &Path,
     executor: ExecutorArg,
     runtime: PluginRuntimeConfig,
+    options: &CliOptions,
     fixtures: DatabaseFixtures,
     operation: F
 ) -> AppResult<(Value, bool)>
@@ -553,9 +562,19 @@ fn run_single_plugin<F>(
 {
     configure_database_mock(fixtures);
     let parent = plugin_file.parent().unwrap_or_else(|| Path::new("."));
-    let process_executor = process_config
+    let mut process_executor = process_config
         ::from_environment(executor == ExecutorArg::Process)
         .map_err(cli_error)?;
+    if let Some(max_workers) = options.max_process_workers {
+        process_executor.max_worker_count = Some(max_workers);
+        process_executor.validate().map_err(cli_error)?;
+        if max_workers < runtime.process_worker_count {
+            return Err(Box::new(cli_error(format!(
+                "--max-process-workers ({max_workers}) must be >= --process-workers ({})",
+                runtime.process_worker_count
+            ))));
+        }
+    }
     let host = PluginHostInstance::new(PluginHostConfig {
         plugin_root: parent.to_path_buf(),
         runtime,
@@ -821,9 +840,19 @@ fn run_test_suite(
         configure_database_mock(fixtures);
     }
     let runtime = runtime_config(&suite.timeouts, options);
-    let process_executor = process_config
+    let mut process_executor = process_config
         ::from_environment(executor == ExecutorArg::Process)
         .map_err(cli_error)?;
+    if let Some(max_workers) = options.max_process_workers {
+        if max_workers < runtime.process_worker_count {
+            return Err(Box::new(cli_error(format!(
+                "--max-process-workers ({max_workers}) must be >= --process-workers ({})",
+                runtime.process_worker_count
+            ))));
+        }
+        process_executor.max_worker_count = Some(max_workers);
+        process_executor.validate().map_err(cli_error)?;
+    }
     let host = PluginHostInstance::new(PluginHostConfig {
         plugin_root: plugin_file
             .parent()
@@ -1588,7 +1617,8 @@ fn live_database_state() -> &'static Mutex<Option<LiveDatabaseState>> {
 fn start_live_database_plugin(
     path: &Path,
     executor: ExecutorArg,
-    runtime: PluginRuntimeConfig
+    runtime: PluginRuntimeConfig,
+    options: &CliOptions
 ) -> AppResult<()> {
     let plugin_file = fs
         ::canonicalize(path)
@@ -1614,9 +1644,19 @@ fn start_live_database_plugin(
             )
         );
     }
-    let process_executor = process_config
+    let mut process_executor = process_config
         ::from_environment(executor == ExecutorArg::Process)
         .map_err(cli_error)?;
+    if let Some(max_workers) = options.max_process_workers {
+        if max_workers < runtime.process_worker_count {
+            return Err(Box::new(cli_error(format!(
+                "--max-process-workers ({max_workers}) must be >= --process-workers ({})",
+                runtime.process_worker_count
+            ))));
+        }
+        process_executor.max_worker_count = Some(max_workers);
+        process_executor.validate().map_err(cli_error)?;
+    }
     let host = Arc::new(
         PluginHostInstance::new(PluginHostConfig {
             plugin_root: plugin_file
@@ -1858,7 +1898,8 @@ OPTIONS:
   --timeout-ms <n>               Override plugin call timeout (1..600000 ms)
   --unload-timeout-ms <n>        Override runtime quiescing timeout
   --lifecycle-timeout-ms <n>     Override on_unload/destroy callback timeout
-  --process-workers <n>          Number of PluginWorker processes in process mode (1..16)
+  --process-workers <n>          Minimum number of PluginWorker processes in process mode (1..16)
+  --max-process-workers <n>      Maximum worker count for automatic scale-up (>= minimum, <=16)
   --output, -o <file>             Also write the machine-readable JSON output to a file
   --format json                   JSON is the only supported output format
 
@@ -2087,5 +2128,14 @@ mod tests {
             ["--process-workers", "0"].into_iter().map(str::to_owned)
         );
         assert!(zero.is_err(), "zero process workers must be rejected");
+
+        let max = parse_options(
+            ["--max-process-workers", "6"].into_iter().map(str::to_owned)
+        ).expect("valid maximum worker count must parse");
+        assert_eq!(max.max_process_workers, Some(6));
+        let invalid_max = parse_options(
+            ["--max-process-workers", "17"].into_iter().map(str::to_owned)
+        );
+        assert!(invalid_max.is_err(), "maximum process worker count above 16 must be rejected");
     }
 }

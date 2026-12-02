@@ -69,7 +69,7 @@ pub struct PluginHealthSnapshot {
     /// execution and when no process worker is currently alive. In a pool this is the first live
     /// worker PID retained for compatibility with existing consumers.
     pub worker_pid: Option<u32>,
-    /// Configured number of independent PluginWorker processes. Zero for in-process execution.
+    /// Current desired/target number of independent PluginWorker processes. Zero for in-process execution.
     pub worker_process_count: usize,
     /// Number of PluginWorker processes that are currently alive.
     pub live_worker_process_count: usize,
@@ -114,6 +114,13 @@ pub struct PluginHealthSnapshot {
 #[derive(Debug)]
 pub(super) struct PluginHealthRuntimeState {
     pub(super) state: PluginHealthState,
+    /// Tracks degradation caused specifically by missing process-pool members. It allows health
+    /// to recover automatically once the supervisor has restored the configured target size,
+    /// without clearing unrelated plugin/domain errors.
+    pub(super) process_pool_degraded: bool,
+    /// Health state that was active before the process-pool overlay. Domain/plugin failures that
+    /// occur while the pool is degraded update this saved state and survive pool recovery.
+    pub(super) process_pool_previous_health: Option<(PluginHealthState, Option<String>)>,
     pub(super) timed_out_active_calls: u64,
     pub(super) last_failure_call_id: u64,
     pub(super) last_error: Option<String>,
@@ -123,6 +130,8 @@ impl PluginHealthRuntimeState {
     pub(super) fn ready() -> Self {
         Self {
             state: PluginHealthState::Ready,
+            process_pool_degraded: false,
+            process_pool_previous_health: None,
             timed_out_active_calls: 0,
             last_failure_call_id: 0,
             last_error: None,

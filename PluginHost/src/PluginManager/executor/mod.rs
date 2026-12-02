@@ -44,14 +44,13 @@ pub(super) trait PluginExecutor: Send + Sync {
         None
     }
 
-    /// Number of worker processes configured/owned by this executor. In-process executors return
-    /// zero because they do not own child processes.
+    /// Desired/target number of worker processes maintained by this executor. In-process
+    /// executors return zero because they do not own child processes.
     fn worker_process_count(&self) -> usize {
         0
     }
 
     /// Number of child processes currently alive and owned by this executor.
-    #[allow(dead_code)]
     fn live_worker_process_count(&self) -> usize {
         usize::from(self.worker_pid().is_some())
     }
@@ -125,9 +124,10 @@ pub(super) trait PluginExecutor: Send + Sync {
     fn emergency_shutdown(&self);
 }
 
-/// Selects the implementation behind the PluginHostInstance runtime API. In-process execution remains the
-/// default; process execution is an explicit local/integration opt-in until an enforced OS sandbox
-/// is implemented. The IPC capability broker is implemented but does not itself provide isolation.
+/// Selects the implementation behind the PluginHostInstance runtime API. In-process execution
+/// remains the default; process execution is an explicit opt-in that hosts plugin instances in
+/// independent worker processes. Each process applies the configured platform sandbox policy;
+/// process pooling adds parallelism without multiplexing calls inside one worker.
 pub(super) fn load_plugin(
     path: &std::path::Path,
     config: PluginRuntimeConfig,

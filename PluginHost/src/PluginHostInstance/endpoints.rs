@@ -22,6 +22,28 @@ impl PluginHostInstance {
             .plugin_ids()
     }
 
+    /// Returns plugin IDs in dependency-aware shutdown order.
+    ///
+    /// Domain plugins may use the DataSource capability, so Domain plugins are stopped before
+    /// DataSource providers. Within each kind, reverse registration order is retained.
+    pub fn loaded_plugin_ids_in_shutdown_order(&self) -> Vec<i64> {
+        let manager = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let mut plugins = manager
+            .plugin_ids()
+            .into_iter()
+            .map(|id| {
+                let kind = manager
+                    .get_manifest(id)
+                    .map(|manifest| manifest.kind)
+                    .unwrap_or(PluginContracts::ApiContract::PluginKind::Domain);
+                (id, kind)
+            })
+            .collect::<Vec<_>>();
+
+        plugins.sort_by(compare_plugin_shutdown_order);
+        plugins.into_iter().map(|(id, _)| id).collect()
+    }
+
     pub fn plugin_count(&self) -> usize {
         self.inner
             .lock()
@@ -144,4 +166,44 @@ fn resolve_endpoint_route_for(
         );
     }
     Ok(Some(route))
+}
+
+fn compare_plugin_shutdown_order(
+    left: &(i64, PluginContracts::ApiContract::PluginKind),
+    right: &(i64, PluginContracts::ApiContract::PluginKind),
+) -> std::cmp::Ordering {
+    use PluginContracts::ApiContract::PluginKind;
+
+    let rank = |kind| match kind {
+        PluginKind::Domain => 0_u8,
+        PluginKind::DataSource => 1_u8,
+    };
+
+    rank(left.1)
+        .cmp(&rank(right.1))
+        .then_with(|| right.0.cmp(&left.0))
+}
+
+#[cfg(test)]
+mod plugin_shutdown_order_tests {
+    use super::compare_plugin_shutdown_order;
+    use PluginContracts::ApiContract::PluginKind;
+
+    #[test]
+    fn domain_dependants_stop_before_datasource_providers() {
+        // The provider deliberately has the highest ID: kind-aware ordering must win over
+        // registration order and still stop every Domain dependant before the DataSource.
+        let mut plugins = vec![
+            (10, PluginKind::Domain),
+            (11, PluginKind::Domain),
+            (12, PluginKind::DataSource),
+        ];
+        plugins.sort_by(compare_plugin_shutdown_order);
+
+        assert_eq!(plugins, vec![
+            (11, PluginKind::Domain),
+            (10, PluginKind::Domain),
+            (12, PluginKind::DataSource),
+        ]);
+    }
 }

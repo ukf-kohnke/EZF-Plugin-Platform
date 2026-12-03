@@ -10,14 +10,14 @@ The nested `Plugin-SDK` Git submodule is an independent Cargo workspace and owns
 
 | Item | Current source value |
 |---|---|
-| Platform workspace version | `1.0.9` |
+| Platform workspace version | `1.0.17` |
 | Rust edition | `2024` |
 | Cargo resolver | `2` |
 | Plugin ABI | ABI V2 (`InstantiateV2`, ABI version `2`) |
 | Logical plugin contract | SDK contract `11`; host also accepts legacy contract `8` without `description` |
 | Host/worker IPC | Protocol `1.0` |
 | Default executor | `InProcess` |
-| Worker package / binary | `PluginWorker` `1.0.3` / `ezf-plugin-worker` |
+| Worker package / binary | `PluginWorker` `1.0.5` / `ezf-plugin-worker` |
 | Test-host package / binary | `PluginTestHost` / `ezf-plugin-test-host` |
 | Nested SDK workspace version | `1.0.5` |
 
@@ -29,16 +29,16 @@ The root `Cargo.toml` includes the following workspace members. `Plugin-SDK` is 
 
 | Crate | Package version | Responsibility |
 |---|---:|---|
-| `PluginHost` | `1.0.8` | Explicitly configured host instance, plugin catalog/registry, endpoint index, loading policy, lifecycle, health, DataSource selection, and executor selection. |
-| `PluginExecutionCore` | `1.0.8` | Shared native-library loading and ABI V2 calls, ABI layout checks, response-buffer ownership and freeing. |
-| `PluginIpc` | `1.0.8` | Versioned IPC messages, bounded frame encoding/decoding, request correlation and capability protocol types. It does not spawn processes or load plugins. |
-| `PluginWorker` | `1.0.3` | `ezf-plugin-worker` process that loads and invokes one plugin library and serves host-brokered capabilities. |
-| `PluginTestHost` | `1.0.8` | `ezf-plugin-test-host` CLI for inspecting, invoking and scenario-testing a plugin outside `BackendSrv`. |
-| `FilterContracts` | `1.0.8` | Shared, database-independent filtering, sorting, column and pagination data structures. |
+| `PluginHost` | `1.0.17` | Explicitly configured host instance, plugin catalog/registry, endpoint index, loading policy, lifecycle, health, DataSource selection, and executor selection. |
+| `PluginExecutionCore` | `1.0.17` | Shared native-library loading and ABI V2 calls, ABI layout checks, response-buffer ownership and freeing. |
+| `PluginIpc` | `1.0.17` | Versioned IPC messages, bounded frame encoding/decoding, request correlation and capability protocol types. It does not spawn processes or load plugins. |
+| `PluginWorker` | `1.0.5` | `ezf-plugin-worker` process that loads and invokes one plugin library and serves host-brokered capabilities. |
+| `PluginTestHost` | `1.0.17` | `ezf-plugin-test-host` CLI for inspecting, invoking and scenario-testing a plugin outside `BackendSrv`. |
+| `FilterContracts` | `1.0.17` | Shared, database-independent filtering, sorting, column and pagination data structures. |
 
 ### Component boundaries
 
-- **`PluginHost`** owns one `PluginHostInstance`. The instance captures its plugin root, executor choice, runtime limits, DataSource selection, database capability callback, catalog, and lifecycle state. Separate instances do not share a process-global registry or database callback.
+- **`PluginHost`** owns one `PluginHostInstance`. The instance captures its plugin root, executor choice, runtime limits, DataSource selection, database capability callback, catalog, and lifecycle state. Separate instances do not share a process-global registry or database callback. Logging is a separate boundary: ABI V2 does not provide host context in the logger callback, and the SDK logger is global per loaded plugin image. The host therefore supplies the same stable callback for all instances and forwards plugin logs to the application logger. The SDK rejects a different callback rather than silently retaining the first; separate per-host log sinks require a future ABI extension.
 - **`PluginExecutionCore`** is the common ABI V2 dynamic-library execution layer used by the in-process host and worker. It owns the library for the plugin lifetime and handles plugin-owned response buffers according to the ABI contract.
 - **`PluginIpc`** defines the worker wire protocol. The current protocol is version `1.0`; the fixed header is 36 bytes, the default control section is limited to 1 MiB, and the default payload section to 64 MiB.
 - **`PluginWorker`** runs outside the backend process in process mode. It loads the plugin through `PluginExecutionCore` and brokers database/log requests through IPC. It does not expose HTTP routes and does not own the host's plugin catalog.

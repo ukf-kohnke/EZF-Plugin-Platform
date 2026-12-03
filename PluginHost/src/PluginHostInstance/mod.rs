@@ -95,18 +95,24 @@ impl Default for PluginHostConfig {
     }
 }
 
-/// One independent plugin-host instance.
-///
-/// Registry/catalog state, database capability, and per-library lifecycle-operation guards are
-/// all owned by this object. Independent instances can therefore use different plugin roots,
-/// runtime limits, executor backends, and database callbacks without overwriting each other's
-/// state. Every consumer receives its own explicitly constructed host instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PluginOperationKind {
     Loading,
     Unloading,
 }
 
+/// One independent plugin-host instance.
+///
+/// Registry/catalog state, database capability, and per-library lifecycle-operation guards are
+/// all owned by this object. Independent instances can therefore use different plugin roots,
+/// runtime limits, executor backends, and database callbacks without overwriting each other's
+/// state. Every consumer receives its own explicitly constructed host instance.
+///
+/// Logging is intentionally not host-instance isolated in ABI V2. The ABI logger callback has
+/// no host userdata, and the SDK's `log` facade binds one callback per loaded plugin image. This
+/// host supplies the same stable callback for every instance, so all plugin messages are forwarded
+/// to the consuming application's process-wide logger. Per-host log sinks require a future ABI
+/// extension carrying an explicit callback context.
 pub struct PluginHostInstance {
     pub(super) inner: Arc<Mutex<PluginManager>>,
     pub(super) config: PluginHostConfig,

@@ -10,7 +10,7 @@ Das verschachtelte Git-Submodul `Plugin-SDK` ist ein eigenständiger Cargo-Works
 
 | Merkmal | Aktueller Quellstand |
 |---|---|
-| Platform-Workspace-Version | `1.0.17` |
+| Platform-Workspace-Version | `1.0.18` |
 | Rust-Edition | `2024` |
 | Cargo-Resolver | `2` |
 | Plugin-ABI | ABI V2 (`InstantiateV2`, ABI-Version `2`) |
@@ -29,12 +29,12 @@ Die folgenden Crates sind Mitglieder des Root-`Cargo.toml`. `Plugin-SDK` ist aus
 
 | Crate | Paketversion | Verantwortung |
 |---|---:|---|
-| `PluginHost` | `1.0.17` | Explizite Host-Instanz, Plugin-Katalog/-Registry, Endpoint-Index, Ladepolitik, Lifecycle, Health, DataSource-Auswahl und Executor-Auswahl. |
-| `PluginExecutionCore` | `1.0.17` | Gemeinsames Laden nativer Bibliotheken und ABI-V2-Aufrufe, ABI-Layoutprüfungen sowie Besitz und Freigabe von Response-Puffern. |
-| `PluginIpc` | `1.0.17` | Versionierte IPC-Nachrichten, begrenztes Frame-Encoding/-Decoding, Request-Korrelation und Capability-Protokolltypen. Startet keine Prozesse und lädt keine Plugins. |
+| `PluginHost` | `1.0.18` | Explizite Host-Instanz, Plugin-Katalog/-Registry, Endpoint-Index, Ladepolitik, Lifecycle, Health, DataSource-Auswahl und Executor-Auswahl. |
+| `PluginExecutionCore` | `1.0.18` | Gemeinsames Laden nativer Bibliotheken und ABI-V2-Aufrufe, ABI-Layoutprüfungen sowie Besitz und Freigabe von Response-Puffern. |
+| `PluginIpc` | `1.0.18` | Versionierte IPC-Nachrichten, begrenztes Frame-Encoding/-Decoding, Request-Korrelation und Capability-Protokolltypen. Startet keine Prozesse und lädt keine Plugins. |
 | `PluginWorker` | `1.0.5` | Prozess `ezf-plugin-worker`, der eine Plugin-Bibliothek lädt/aufruft und Host-vermittelte Capabilities bereitstellt. |
-| `PluginTestHost` | `1.0.17` | CLI `ezf-plugin-test-host` zum Inspizieren, Aufrufen und szenariobasierten Testen eines Plugins ohne `BackendSrv`. |
-| `FilterContracts` | `1.0.17` | Gemeinsame, datenbankunabhängige Filter-, Sortier-, Spalten- und Paginierungsstrukturen. |
+| `PluginTestHost` | `1.0.18` | CLI `ezf-plugin-test-host` zum Inspizieren, Aufrufen und szenariobasierten Testen eines Plugins ohne `BackendSrv`. |
+| `FilterContracts` | `1.0.18` | Gemeinsame, datenbankunabhängige Filter-, Sortier-, Spalten- und Paginierungsstrukturen. |
 
 ### Grenzen der Komponenten
 

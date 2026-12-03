@@ -10,7 +10,7 @@ The nested `Plugin-SDK` Git submodule is an independent Cargo workspace and owns
 
 | Item | Current source value |
 |---|---|
-| Platform workspace version | `1.0.17` |
+| Platform workspace version | `1.0.18` |
 | Rust edition | `2024` |
 | Cargo resolver | `2` |
 | Plugin ABI | ABI V2 (`InstantiateV2`, ABI version `2`) |
@@ -29,12 +29,12 @@ The root `Cargo.toml` includes the following workspace members. `Plugin-SDK` is 
 
 | Crate | Package version | Responsibility |
 |---|---:|---|
-| `PluginHost` | `1.0.17` | Explicitly configured host instance, plugin catalog/registry, endpoint index, loading policy, lifecycle, health, DataSource selection, and executor selection. |
-| `PluginExecutionCore` | `1.0.17` | Shared native-library loading and ABI V2 calls, ABI layout checks, response-buffer ownership and freeing. |
-| `PluginIpc` | `1.0.17` | Versioned IPC messages, bounded frame encoding/decoding, request correlation and capability protocol types. It does not spawn processes or load plugins. |
+| `PluginHost` | `1.0.18` | Explicitly configured host instance, plugin catalog/registry, endpoint index, loading policy, lifecycle, health, DataSource selection, and executor selection. |
+| `PluginExecutionCore` | `1.0.18` | Shared native-library loading and ABI V2 calls, ABI layout checks, response-buffer ownership and freeing. |
+| `PluginIpc` | `1.0.18` | Versioned IPC messages, bounded frame encoding/decoding, request correlation and capability protocol types. It does not spawn processes or load plugins. |
 | `PluginWorker` | `1.0.5` | `ezf-plugin-worker` process that loads and invokes one plugin library and serves host-brokered capabilities. |
-| `PluginTestHost` | `1.0.17` | `ezf-plugin-test-host` CLI for inspecting, invoking and scenario-testing a plugin outside `BackendSrv`. |
-| `FilterContracts` | `1.0.17` | Shared, database-independent filtering, sorting, column and pagination data structures. |
+| `PluginTestHost` | `1.0.18` | `ezf-plugin-test-host` CLI for inspecting, invoking and scenario-testing a plugin outside `BackendSrv`. |
+| `FilterContracts` | `1.0.18` | Shared, database-independent filtering, sorting, column and pagination data structures. |
 
 ### Component boundaries
 

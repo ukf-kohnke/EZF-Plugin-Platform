@@ -2,9 +2,9 @@
 
 [Deutsche Dokumentation](README_DE.md) · [Platform overview](../README.md)
 
-`ezf-plugin-test-host` tests one ABI V2 domain plugin without starting `BackendSrv`. It uses the same
+`ezf-plugin-test-host` tests one ABI V2 plugin without starting `BackendSrv`. It uses the same
 `PluginHostInstance`, `PluginExecutionCore`, and (in process mode) `PluginWorker`/`PluginIpc`
-implementation as the backend. A suite loads one selected domain library, runs scenarios sequentially,
+implementation as the backend. A suite loads one selected plugin library, runs scenarios sequentially,
 records host and database diagnostics, notifies sessions when configured, and records the final
 unload as a lifecycle test. Database access can either use deterministic mock fixtures or an explicitly
 selected real DataSource plugin (for example the deployed `MolgenDB` plugin).
@@ -46,6 +46,18 @@ The test host never disables sandbox checks implicitly. On Linux, use a suitable
 `EZF_PLUGIN_SANDBOX_PROFILE` (or per-plugin `EZF_PLUGIN_SANDBOX_PROFILES`) for enforced execution,
 or explicitly opt into `EZF_PLUGIN_ALLOW_UNCONFINED=1` only for development/testing. The current
 process executor supports Unix-domain sockets only. An unconfined worker is **not** OS-sandboxed.
+
+The process pool can be sized with two additional CLI options:
+
+- `--process-workers <n>`: minimum number of independent worker processes per plugin (`1..=16`,
+  default `1`).
+- `--max-process-workers <n>`: upper bound for automatic scale-up (at least the configured minimum
+  and at most `16`). Without this option, the pool stays at its minimum size.
+
+Each process owns an independent plugin instance. Requests with the same non-empty session ID stay
+on the same process until session close succeeds. A worker handles one top-level IPC operation at a
+time; parallel plugin calls therefore require multiple processes. An in-flight request is not replayed
+on another worker after a process exit.
 
 ## Scenario format
 

@@ -10,18 +10,18 @@ The nested `Plugin-SDK` Git submodule is an independent Cargo workspace and owns
 
 | Item | Current source value |
 |---|---|
-| Platform workspace version | `1.0.18` |
+| Platform workspace version | `1.0.19` |
 | Rust edition | `2024` |
 | Cargo resolver | `2` |
 | Plugin ABI | ABI V2 (`InstantiateV2`, ABI version `2`) |
-| Logical plugin contract | SDK contract `11`; host also accepts legacy contract `8` without `description` |
+| Logical plugin contract | SDK contract `12`; host accepts manifest contracts `8..=12` (description v9, endpoint authorization v10, scoped authorization v11, error display handling v12) |
 | Host/worker IPC | Protocol `1.0` |
 | Default executor | `InProcess` |
 | Worker package / binary | `PluginWorker` `1.0.5` / `ezf-plugin-worker` |
 | Test-host package / binary | `PluginTestHost` / `ezf-plugin-test-host` |
-| Nested SDK workspace version | `1.0.5` |
+| Nested SDK workspace version | `1.0.8` |
 
-The platform package version, SDK package version, manifest contract version, and binary ABI version describe different compatibility boundaries. Do not increment or compare them as though they were one version.
+The platform package version, SDK package version, manifest contract version, and binary ABI version describe different compatibility boundaries. Do not increment or compare them as though they were one version. Contract compatibility is feature-aware: optional descriptions require contract 9, endpoint authorization metadata requires 10, scoped authorization metadata requires 11, and endpoint-error display handling requires 12.
 
 ## Workspace components
 
@@ -29,12 +29,12 @@ The root `Cargo.toml` includes the following workspace members. `Plugin-SDK` is 
 
 | Crate | Package version | Responsibility |
 |---|---:|---|
-| `PluginHost` | `1.0.18` | Explicitly configured host instance, plugin catalog/registry, endpoint index, loading policy, lifecycle, health, DataSource selection, and executor selection. |
-| `PluginExecutionCore` | `1.0.18` | Shared native-library loading and ABI V2 calls, ABI layout checks, response-buffer ownership and freeing. |
-| `PluginIpc` | `1.0.18` | Versioned IPC messages, bounded frame encoding/decoding, request correlation and capability protocol types. It does not spawn processes or load plugins. |
+| `PluginHost` | `1.0.19` | Explicitly configured host instance, plugin catalog/registry, endpoint index, loading policy, lifecycle, health, DataSource selection, and executor selection. |
+| `PluginExecutionCore` | `1.0.19` | Shared native-library loading and ABI V2 calls, ABI layout checks, response-buffer ownership and freeing. |
+| `PluginIpc` | `1.0.19` | Versioned IPC messages, bounded frame encoding/decoding, request correlation and capability protocol types. It does not spawn processes or load plugins. |
 | `PluginWorker` | `1.0.5` | `ezf-plugin-worker` process that loads and invokes one plugin library and serves host-brokered capabilities. |
-| `PluginTestHost` | `1.0.18` | `ezf-plugin-test-host` CLI for inspecting, invoking and scenario-testing a plugin outside `BackendSrv`. |
-| `FilterContracts` | `1.0.18` | Shared, database-independent filtering, sorting, column and pagination data structures. |
+| `PluginTestHost` | `1.0.19` | `ezf-plugin-test-host` CLI for inspecting, invoking and scenario-testing a plugin outside `BackendSrv`. |
+| `FilterContracts` | `1.0.19` | Shared, database-independent filtering, sorting, column and pagination data structures. |
 
 ### Component boundaries
 
@@ -54,11 +54,13 @@ Consumers construct a `PluginHostConfig` and pass it to `PluginHostInstance::new
 | Mode | Execution | Current constraints |
 |---|---|---|
 | `InProcess` | Plugin library is loaded and invoked in the host process through `PluginExecutionCore`. | Plugin calls can run concurrently within the per-plugin worker/admission limits. A plugin panic/error is contained by the runtime boundary, but a native plugin still shares the host process. |
-| `Process` | A worker process loads the plugin and exchanges requests with the host using `PluginIpc`. | The current transport uses Unix-domain sockets and is supported on Unix targets. A worker's top-level IPC invocation path is single-flight; increasing the host's in-process worker-thread count does not create parallel calls inside that worker. |
+| `Process` | A pool of worker processes loads independent instances of the plugin and exchanges requests with the host using `PluginIpc`. | The current transport uses Unix-domain sockets and is supported on Unix targets. Each worker handles one top-level IPC operation at a time; parallelism comes from multiple processes. Requests with the same non-empty session ID keep process affinity until session close succeeds. |
 
-The default `PluginRuntimeConfig` is currently 30 seconds for endpoint calls, 10 seconds for unload, 10 seconds for lifecycle operations, 16 persistent worker threads, 32 admitted calls and queue capacity 24 per plugin. These are defaults, not universal sizing recommendations. The Process executor defaults to 500 ms cancellation grace and a 2 second worker shutdown timeout; both are bounded by validation.
+The default `PluginRuntimeConfig` is 30 seconds for endpoint calls, 10 seconds for unload, 10 seconds for lifecycle callbacks, 16 persistent host-side worker threads, 1 process worker per plugin, 32 admitted calls and queue capacity 24 per plugin. These are defaults, not universal sizing recommendations. In process mode, actual plugin parallelism is additionally bounded by the number of live worker processes. The Process executor defaults to 500 ms cancellation grace, a 2 second worker shutdown timeout and 4,096 host-capability requests per top-level call (soft limit); its configuration is validated against bounded ranges.
 
-A host selects database capability from loaded plugins with manifest kind `DataSource`. Consumers that require database access must make sure the host has exactly one selectable DataSource. Domain plugins use the SDK database capability and do not link to a concrete database plugin.
+A host selects database capability from loaded plugins with manifest kind `DataSource`. Consumers that require database access must make sure exactly one selectable DataSource is loaded; zero or multiple providers make database dispatch unavailable. Domain plugins use the SDK database capability and do not link to a concrete database plugin.
+
+Plugin loading can use `PluginLoadPolicy::required_all()` or `optional_all()` with per-plugin overrides. The policy-aware load API returns a `PluginLoadReport` that distinguishes required from optional failures. `handle_loaded_endpoint` dispatches only to already loaded plugins; `handle_endpoint` retains discovery fallback behavior for compatibility. `PluginHostInstance` also exposes per-plugin health snapshots, a readiness check, the plugin catalog, and an immutable snapshot of active Domain-plugin API endpoints. A health snapshot includes process-pool target/live counts and PIDs, queue and active-call counts, effective parallelism, timeout/failure/rejection counters, and the last error.
 
 ## Process worker and sandbox
 
@@ -92,7 +94,7 @@ cargo run -p PluginTestHost -- test /absolute/path/to/libmy_plugin.so \
   --output target/plugin-test-report.json
 ```
 
-The CLI also supports a single `call`, process execution, deterministic database mock rules, and an explicitly selected live DataSource plugin. It emits a machine-readable JSON report and uses exit codes `0` (all assertions passed), `1` (test/lifecycle assertion failed), and `2` (invalid input or setup error). A mock state is scoped to one test-host process; a scenario suite is executed sequentially against one plugin instance. See [Plugin Test Host](PluginTestHost/README.md) for the complete scenario schema and live-database examples.
+The CLI also supports a single `call`, process execution, deterministic database mock rules, an explicitly selected live DataSource plugin, and process-pool sizing through `--process-workers` / `--max-process-workers`. It emits a machine-readable JSON report and uses exit codes `0` (all assertions passed), `1` (test/lifecycle assertion failed), and `2` (invalid input or setup error). A mock state is scoped to one test-host process; a scenario suite is executed sequentially against one selected plugin instance. See [Plugin Test Host](PluginTestHost/README.md) for the complete scenario schema and live-database examples.
 
 ## Build and test
 
@@ -122,7 +124,7 @@ The backend supplies application concerns such as Rocket routes, authentication,
 
 ## Further documentation
 
-- [Plugin Host process-executor configuration](PluginHost/docs/process-executor-configuration.md) (currently documented in German)
+- [Plugin Host process-executor configuration](PluginHost/docs/process-executor-configuration.en.md) · [Deutsch](PluginHost/docs/process-executor-configuration.md)
 - [Plugin Worker](PluginWorker/README.md) · [German](PluginWorker/README_DE.md)
 - [Plugin Test Host](PluginTestHost/README.md) · [German](PluginTestHost/README_DE.md)
 - [Plugin SDK](Plugin-SDK/README.md) · [German](Plugin-SDK/README_DE.md)
